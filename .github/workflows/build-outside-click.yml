@@ -1,7 +1,7 @@
 # Custom Glossa 0.1.0 Windows portable build (outside-click feature).
 # Save this file at .github/workflows/build-outside-click.yml in your fork.
 # It checks out the original uploaded source revision and applies the patch.
-name: Glossa 0.1.0 - outside click - Windows x64
+name: Glossa 0.1.0 - outside click + modifiers (Ctrl or Alt) - Windows x64
 
 on:
   workflow_dispatch:
@@ -20,7 +20,7 @@ jobs:
       TARGET: x86_64-pc-windows-msvc
       RUSTFLAGS: -C target-feature=+crt-static
       CARGO_TERM_COLOR: always
-      NAME: glossa-0.1.0-outside-click-windows-x64
+      NAME: glossa-0.1.0-outside-click-modifiers-windows-x64
     steps:
       - name: Checkout the exact original source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -32,7 +32,7 @@ jobs:
         run: |
           cat > outside-click.patch <<'GLOSSA_PATCH'
           diff --git a/crates/glossa-core/locales/ru.json b/crates/glossa-core/locales/ru.json
-          index 4219f28..2a36530 100644
+          index 4219f28..253168c 100644
           --- a/crates/glossa-core/locales/ru.json
           +++ b/crates/glossa-core/locales/ru.json
           @@ -333,6 +333,7 @@
@@ -43,8 +43,19 @@ jobs:
                "options.appearance.seconds": "с",
                "options.appearance.icons": "Значки:",
                "options.appearance.icon_dictionary": "Показывать значок словаря",
+          @@ -456,6 +457,10 @@
+               "options.advanced.remove_line_breaks": "Удалять переносы строк",
+               "options.advanced.mouse_mode_group": "Режим мыши",
+               "options.advanced.mouse_ctrl_only": "Режим мыши только при нажатой клавише Ctrl",
+          +    "options.advanced.mouse_modifier_only": "Режим мыши только при нажатой клавише-модификаторе",
+          +    "options.advanced.mouse_modifier": "Клавиша-модификатор:",
+          +    "options.advanced.mouse_modifier_ctrl_or_alt": "Ctrl или Alt",
+          +    "options.advanced.mouse_modifier_hint": "Удерживайте выбранную клавишу до конца выделения текста. Для Ctrl или Alt достаточно любой из них. Обычное выделение не трогается.",
+               "options.advanced.api_keys": "Ключи API",
+               "options.advanced.ocr_key": "Ключ API для OCR:",
+               "options.advanced.browser_default": "системный",
           diff --git a/crates/glossa-core/src/config.rs b/crates/glossa-core/src/config.rs
-          index 492c2ec..818f669 100644
+          index 492c2ec..6b15987 100644
           --- a/crates/glossa-core/src/config.rs
           +++ b/crates/glossa-core/src/config.rs
           @@ -885,6 +885,8 @@ pub struct PopupConfig {
@@ -64,7 +75,67 @@ jobs:
                        transparency: 15,
                        frame_thickness: 2.0,
                        icons: PopupIcons::default(),
-          @@ -2388,6 +2391,17 @@ fn a_partial_file_keeps_defaults_for_the_rest() {
+          @@ -1309,8 +1312,10 @@ pub enum LayoutIndicator {
+           pub struct MouseMode {
+               pub enabled: bool,
+               pub behaviour: MouseBehaviour,
+          -    /// Only react while Ctrl is held.
+          +    /// Require a modifier. The legacy key name is retained for existing files.
+               pub ctrl_only: bool,
+          +    /// Which modifier is required on Windows when `ctrl_only` is enabled.
+          +    pub modifier: MouseModifier,
+               /// The old switch for the tray click (`false`: the click opens the main
+               /// window instead of toggling mouse mode). Read from old files and moved
+               /// into [`TrayConfig::click`] on load; never written back.
+          @@ -1320,7 +1325,46 @@ pub struct MouseMode {
+           
+           impl Default for MouseMode {
+               fn default() -> Self {
+          -        Self { enabled: false, behaviour: MouseBehaviour::ShowIcon, ctrl_only: false, tray_click_toggles: None }
+          +        Self {
+          +            enabled: false,
+          +            behaviour: MouseBehaviour::ShowIcon,
+          +            ctrl_only: false,
+          +            modifier: MouseModifier::default(),
+          +            tray_click_toggles: None,
+          +        }
+          +    }
+          +}
+          +
+          +/// The held key (or either of two keys) for mouse-mode selections on Windows.
+          +#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+          +#[serde(rename_all = "snake_case")]
+          +pub enum MouseModifier {
+          +    Ctrl,
+          +    #[default]
+          +    Alt,
+          +    Shift,
+          +    CtrlOrAlt,
+          +}
+          +
+          +impl MouseModifier {
+          +    pub const ALL: [Self; 4] = [Self::Alt, Self::Ctrl, Self::Shift, Self::CtrlOrAlt];
+          +
+          +    pub fn label(self) -> &'static str {
+          +        match self {
+          +            Self::Ctrl => "Ctrl",
+          +            Self::Alt => "Alt",
+          +            Self::Shift => "Shift",
+          +            Self::CtrlOrAlt => "Ctrl or Alt",
+          +        }
+          +    }
+          +
+          +    pub fn is_held(self, ctrl: bool, alt: bool, shift: bool) -> bool {
+          +        match self {
+          +            Self::Ctrl => ctrl,
+          +            Self::Alt => alt,
+          +            Self::Shift => shift,
+          +            Self::CtrlOrAlt => ctrl || alt,
+          +        }
+               }
+           }
+           
+          @@ -2388,6 +2432,60 @@ fn a_partial_file_keeps_defaults_for_the_rest() {
                    assert_eq!(c.appearance.popup.auto_hide_secs, 5);
                }
            
@@ -79,11 +150,68 @@ jobs:
           +        assert_eq!(restored.appearance.popup.auto_hide_secs, 5);
           +    }
           +
+          +    #[test]
+          +    fn mouse_modifier_defaults_to_alt_and_preserves_existing_settings() {
+          +        let old = Config::from_toml(
+          +            "[mouse_mode]\nenabled = true\nctrl_only = true\nbehaviour = \"show_translation\"\n[appearance.popup]\nclose_on_outside_click = true\nauto_hide_secs = 17\n",
+          +        )
+          +        .unwrap();
+          +        assert!(old.mouse_mode.enabled);
+          +        assert!(old.mouse_mode.ctrl_only);
+          +        assert_eq!(old.mouse_mode.behaviour, MouseBehaviour::ShowTranslation);
+          +        assert_eq!(old.mouse_mode.modifier, MouseModifier::Alt);
+          +        assert!(old.appearance.popup.close_on_outside_click);
+          +        assert_eq!(old.appearance.popup.auto_hide_secs, 17);
+          +        assert!(!Config::default().mouse_mode.ctrl_only);
+          +        for modifier in MouseModifier::ALL {
+          +            let mut cfg = old.clone();
+          +            cfg.mouse_mode.modifier = modifier;
+          +            let restored = Config::from_toml(&cfg.to_toml()).unwrap();
+          +            assert_eq!(restored.mouse_mode, cfg.mouse_mode);
+          +            assert!(restored.appearance.popup.close_on_outside_click);
+          +            assert_eq!(restored.appearance.popup.auto_hide_secs, 17);
+          +        }
+          +    }
+          +
+          +    #[test]
+          +    fn mouse_modifier_matches_held_key() {
+          +        // Each entry contains expected outcomes in the order of ALL:
+          +        // Alt, Ctrl, Shift, CtrlOrAlt. Test all eight possible key states.
+          +        for (ctrl, alt, shift, expected) in [
+          +            (false, false, false, [false, false, false, false]),
+          +            (true, false, false, [false, true, false, true]),
+          +            (false, true, false, [true, false, false, true]),
+          +            (false, false, true, [false, false, true, false]),
+          +            (true, true, false, [true, true, false, true]),
+          +            (true, false, true, [false, true, true, true]),
+          +            (false, true, true, [true, false, true, true]),
+          +            (true, true, true, [true, true, true, true]),
+          +        ] {
+          +            for (modifier, expected) in MouseModifier::ALL.into_iter().zip(expected) {
+          +                assert_eq!(modifier.is_held(ctrl, alt, shift), expected, "{modifier:?}: {ctrl} {alt} {shift}");
+          +            }
+          +        }
+          +    }
+          +
                fn scratch(tag: &str) -> PathBuf {
                    let dir = std::env::temp_dir().join(format!("glossa-cfg-{tag}-{}", std::process::id()));
                    let _ = std::fs::remove_dir_all(&dir);
+          diff --git a/crates/glossa-core/src/legacy.rs b/crates/glossa-core/src/legacy.rs
+          index 2d8a7cd..8e634a8 100644
+          --- a/crates/glossa-core/src/legacy.rs
+          +++ b/crates/glossa-core/src/legacy.rs
+          @@ -325,6 +325,9 @@ macro_rules! flag {
+                   a.browser = br;
+               }
+               flag!(config.mouse_mode.ctrl_only, "Advanced", "EnableMouseModeOnCtrl");
+          +    if config.mouse_mode.ctrl_only {
+          +        config.mouse_mode.modifier = crate::config::MouseModifier::Ctrl;
+          +    }
+               if let Some(on) = b(&["Advanced", "SwitchMouseModeOnTrayClick"]) {
+                   config.tray.import_classic_switch(on, crate::config::Os::current());
+               }
           diff --git a/crates/glossa-core/src/locale.rs b/crates/glossa-core/src/locale.rs
-          index 9a4086c..890cb7f 100644
+          index 9a4086c..11d29c2 100644
           --- a/crates/glossa-core/src/locale.rs
           +++ b/crates/glossa-core/src/locale.rs
           @@ -958,6 +958,7 @@ fn english(key: &str) -> Option<&'static str> {
@@ -94,12 +222,35 @@ jobs:
                ("options.appearance.seconds", "seconds", Some("w:14:1194")),
                ("options.appearance.icons", "Icons:", Some("w:14:1137")),
                ("options.appearance.icon_dictionary", "Show open dictionary icon", Some("w:14:1138")),
+          @@ -1106,6 +1107,14 @@ fn english(key: &str) -> Option<&'static str> {
+               ("options.advanced.remove_line_breaks", "Remove line breaks", Some("w:17:1160")),
+               ("options.advanced.mouse_mode_group", "Mouse mode", Some("w:17:1186")),
+               ("options.advanced.mouse_ctrl_only", "Enable mouse mode only when Ctrl is pressed", Some("w:17:1155")),
+          +    ("options.advanced.mouse_modifier_only", "Require a modifier key for mouse mode", None),
+          +    ("options.advanced.mouse_modifier", "Modifier key:", None),
+          +    ("options.advanced.mouse_modifier_ctrl_or_alt", "Ctrl or Alt", None),
+          +    (
+          +        "options.advanced.mouse_modifier_hint",
+          +        "Hold the selected key until you finish selecting text. For Ctrl or Alt, either key is enough. Ordinary selections are left alone.",
+          +        None,
+          +    ),
+               (
+                   "options.advanced.mouse_ctrl_only_hint",
+                   "Only a selection made with Ctrl held down is translated; ordinary selections are left alone.",
           diff --git a/crates/glossa-platform/src/mouse.rs b/crates/glossa-platform/src/mouse.rs
-          index d704734..4384c27 100644
+          index d704734..06a1885 100644
           --- a/crates/glossa-platform/src/mouse.rs
           +++ b/crates/glossa-platform/src/mouse.rs
-          @@ -29,6 +29,9 @@ pub enum Gesture {
-               Selected { at: (i32, i32), ctrl: bool },
+          @@ -24,11 +24,14 @@
+           pub enum Gesture {
+               /// A drag or a double click that may have selected something, at this
+               /// screen position (physical pixels; on macOS points, as
+          -    /// [`crate::window::cursor_position`] gives them there). `ctrl`: Ctrl
+          -    /// was held (on macOS, Ctrl or Cmd).
+          -    Selected { at: (i32, i32), ctrl: bool },
+          +    /// [`crate::window::cursor_position`] gives them there). Modifiers are
+          +    /// sampled on release (on macOS, `ctrl` also includes Cmd).
+          +    Selected { at: (i32, i32), ctrl: bool, alt: bool, shift: bool },
                /// A new PRIMARY selection with its text (Linux).
                Text { text: String, at: Option<(i32, i32)> },
           +    /// A Windows mouse button press, with the top-level HWND under the pointer.
@@ -132,7 +283,7 @@ jobs:
                }
            
                /// Whether mouse mode can work in this session (Windows, macOS, X11), so
-          @@ -81,7 +99,8 @@ fn is_double(prev: ((i32, i32), u32), now: ((i32, i32), u32), double_ms: u32) ->
+          @@ -81,17 +99,20 @@ fn is_double(prev: ((i32, i32), u32), now: ((i32, i32), u32), double_ms: u32) ->
            #[cfg(windows)]
            mod imp {
                use std::cell::RefCell;
@@ -142,9 +293,12 @@ jobs:
                use std::thread::JoinHandle;
            
                use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
-          @@ -89,9 +108,9 @@ mod imp {
+               use windows::Win32::System::LibraryLoader::GetModuleHandleW;
                use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
-               use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetDoubleClickTime, VK_CONTROL};
+          -    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetDoubleClickTime, VK_CONTROL};
+          +    use windows::Win32::UI::Input::KeyboardAndMouse::{
+          +        GetAsyncKeyState, GetDoubleClickTime, VK_CONTROL, VK_MENU, VK_SHIFT,
+          +    };
                use windows::Win32::UI::WindowsAndMessaging::{
           -        CallNextHookEx, GetMessageW, GetWindowThreadProcessId, PostThreadMessageW, SetWindowsHookExW,
           -        UnhookWindowsHookEx, WindowFromPoint, MSG, MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP,
@@ -155,7 +309,7 @@ jobs:
                };
            
                use super::{is_double, is_drag, Gesture, Sink};
-          @@ -100,6 +119,7 @@ struct HookState {
+          @@ -100,6 +121,7 @@ struct HookState {
                    down: Option<(i32, i32)>,
                    last_click: Option<((i32, i32), u32)>,
                    double_ms: u32,
@@ -163,7 +317,7 @@ jobs:
                    /// Gestures seen by the hook, handed to the sink by the message loop.
                    pending: Vec<Gesture>,
                }
-          @@ -135,15 +155,32 @@ fn own_window_at(pt: POINT) -> bool {
+          @@ -135,15 +157,32 @@ fn own_window_at(pt: POINT) -> bool {
                        // valid for the duration of the call.
                        let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
                        let msg = wparam.0 as u32;
@@ -199,7 +353,18 @@ jobs:
                                    return;
                                }
                                let Some(down) = st.down.take() else { return };
-          @@ -178,7 +215,7 @@ pub struct Watcher {
+          @@ -159,7 +198,9 @@ fn own_window_at(pt: POINT) -> bool {
+                               if selected && !own_window_at(info.pt) {
+                                   // SAFETY: no preconditions; the sign bit means "down now".
+                                   let ctrl = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } < 0;
+          -                        st.pending.push(Gesture::Selected { at, ctrl });
+          +                        let alt = unsafe { GetAsyncKeyState(VK_MENU.0 as i32) } < 0;
+          +                        let shift = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) } < 0;
+          +                        st.pending.push(Gesture::Selected { at, ctrl, alt, shift });
+                                   // SAFETY: posting to this very thread's queue.
+                                   unsafe {
+                                       let _ = PostThreadMessageW(GetCurrentThreadId(), WM_GESTURE, WPARAM(0), LPARAM(0));
+          @@ -178,7 +219,7 @@ pub struct Watcher {
                }
            
                impl Watcher {
@@ -208,7 +373,7 @@ jobs:
                        let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, String>>();
                        let thread = std::thread::Builder::new()
                            .name("glossa-mouse".into())
-          @@ -192,6 +229,7 @@ pub fn start(sink: Sink) -> crate::Result<Watcher> {
+          @@ -192,6 +233,7 @@ pub fn start(sink: Sink) -> crate::Result<Watcher> {
                                            down: None,
                                            last_click: None,
                                            double_ms: GetDoubleClickTime(),
@@ -216,6 +381,30 @@ jobs:
                                            pending: Vec::new(),
                                        })
                                    });
+          @@ -330,7 +372,9 @@ struct CGPoint {
+               const TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
+               const FIELD_CLICK_STATE: u32 = 1; // kCGMouseEventClickState
+               const FIELD_WINDOW_UNDER_POINTER: u32 = 91; // kCGMouseEventWindowUnderMousePointer
+          +    const FLAG_SHIFT: u64 = 0x0002_0000; // kCGEventFlagMaskShift
+               const FLAG_CONTROL: u64 = 0x0004_0000; // kCGEventFlagMaskControl
+          +    const FLAG_ALTERNATE: u64 = 0x0008_0000; // kCGEventFlagMaskAlternate
+               const FLAG_COMMAND: u64 = 0x0010_0000; // kCGEventFlagMaskCommand
+               const WINDOW_LIST_INCLUDING_WINDOW: u32 = 1 << 3; // kCGWindowListOptionIncludingWindow
+               const CF_NUMBER_SINT64: isize = 4; // kCFNumberSInt64Type
+          @@ -444,7 +488,12 @@ fn handle(st: &TapState, kind: u32, event: CGEventRef) {
+                           if owner_pid(window as u32) == Some(i64::from(std::process::id())) {
+                               return;
+                           }
+          -                (st.sink)(Gesture::Selected { at, ctrl: flags & (FLAG_CONTROL | FLAG_COMMAND) != 0 });
+          +                (st.sink)(Gesture::Selected {
+          +                    at,
+          +                    ctrl: flags & (FLAG_CONTROL | FLAG_COMMAND) != 0,
+          +                    alt: flags & FLAG_ALTERNATE != 0,
+          +                    shift: flags & FLAG_SHIFT != 0,
+          +                });
+                       }
+                       _ => {}
+                   }
           diff --git a/crates/glossa-ui-egui/src/actions.rs b/crates/glossa-ui-egui/src/actions.rs
           index 6133ed7..df2bf28 100644
           --- a/crates/glossa-ui-egui/src/actions.rs
@@ -370,7 +559,7 @@ jobs:
                                // Panel hotkeys follow which modules may run.
                                register_hotkeys(shell);
           diff --git a/crates/glossa-ui-egui/src/mouse.rs b/crates/glossa-ui-egui/src/mouse.rs
-          index 2db94e5..2225111 100644
+          index 2db94e5..b9bea39 100644
           --- a/crates/glossa-ui-egui/src/mouse.rs
           +++ b/crates/glossa-ui-egui/src/mouse.rs
           @@ -11,7 +11,9 @@
@@ -439,7 +628,7 @@ jobs:
                    self.rx.try_iter().collect()
                }
            }
-          @@ -103,9 +110,10 @@ pub fn poll(&self) -> Vec<Gesture> {
+          @@ -103,11 +110,14 @@ pub fn poll(&self) -> Vec<Gesture> {
            /// Turn a gesture into the selected text, or nothing. Blocks for a moment
            /// (the application finishes updating its selection after the button comes
            /// up); call it off the UI thread.
@@ -447,11 +636,17 @@ jobs:
           +pub fn selection_task(cfg: &Config, gesture: Gesture, observed_at: Instant) -> Option<Task> {
                let m = &cfg.mouse_mode;
                let (text, cursor) = match gesture {
+          -        Gesture::Selected { at, ctrl } => {
+          -            if m.ctrl_only && !ctrl {
           +        Gesture::Pressed { .. } => return None,
-                   Gesture::Selected { at, ctrl } => {
-                       if m.ctrl_only && !ctrl {
+          +        Gesture::Selected { at, ctrl, alt, shift } => {
+          +            // Keep the classic Ctrl/Cmd behaviour on non-Windows platforms.
+          +            let held = if cfg!(windows) { m.modifier.is_held(ctrl, alt, shift) } else { ctrl };
+          +            if m.ctrl_only && !held {
                            return None;
-          @@ -131,7 +139,7 @@ pub fn selection_task(cfg: &Config, gesture: Gesture) -> Option<Task> {
+                       }
+                       std::thread::sleep(Duration::from_millis(60));
+          @@ -131,7 +141,7 @@ pub fn selection_task(cfg: &Config, gesture: Gesture) -> Option<Task> {
                if text.is_empty() || text.chars().count() > 5000 {
                    return None;
                }
@@ -460,7 +655,7 @@ jobs:
            }
            
            /// A small button by the pointer that opens the translation when clicked.
-          @@ -154,10 +162,10 @@ pub fn on_selection(app: &mut GlossaApp, text: String, cursor: Option<(i32, i32)
+          @@ -154,10 +164,10 @@ pub fn on_selection(app: &mut GlossaApp, text: String, cursor: Option<(i32, i32)
                }
                app.last_mouse_text = Some((text.clone(), Instant::now()));
                match app.cfg.mouse_mode.behaviour {
@@ -473,7 +668,7 @@ jobs:
                    }
                    MouseBehaviour::ShowIcon => {
                        let (x, y) = cursor.or_else(glossa_platform::window::cursor_position).unwrap_or((200, 200));
-          @@ -204,7 +212,7 @@ pub fn show_icon(app: &mut GlossaApp, ctx: &egui::Context) {
+          @@ -204,7 +214,7 @@ pub fn show_icon(app: &mut GlossaApp, ctx: &egui::Context) {
                });
                app.float_child(ICON_TITLE);
                if clicked {
@@ -483,9 +678,20 @@ jobs:
                }
                // Keep it while the pointer is over it.
           diff --git a/crates/glossa-ui-egui/src/options.rs b/crates/glossa-ui-egui/src/options.rs
-          index 74ef34d..9355155 100644
+          index 74ef34d..5711021 100644
           --- a/crates/glossa-ui-egui/src/options.rs
           +++ b/crates/glossa-ui-egui/src/options.rs
+          @@ -9,8 +9,8 @@
+           
+           use egui::{vec2, Color32, RichText};
+           use glossa_core::config::{
+          -    CopyAction, DetectMode, ExceptionMode, ExceptionRule, LensMode, MouseBehaviour, ProxyMode, ProxyScheme, TrayAction,
+          -    TrayConfig, VisionLevel,
+          +    CopyAction, DetectMode, ExceptionMode, ExceptionRule, LensMode, MouseBehaviour, MouseModifier, ProxyMode,
+          +    ProxyScheme, TrayAction, TrayConfig, VisionLevel,
+           };
+           use glossa_core::{Action, Capabilities, Config, LangId};
+           use glossa_platform::shell::SHELL;
           @@ -2029,6 +2029,8 @@ fn appearance(app: &mut GlossaApp, ui: &mut egui::Ui, st: &mut OptionsState) {
                        ui.add(egui::Slider::new(&mut p.shade, 0..=90));
                    });
@@ -495,6 +701,42 @@ jobs:
                    row(ui, &app.t("options.appearance.auto_hide"), |ui| {
                        ui.label(app.t("options.appearance.seconds"));
                        ui.add(egui::DragValue::new(&mut p.auto_hide_secs).range(0..=600));
+          @@ -2358,10 +2360,31 @@ fn mouse_mode_options(app: &GlossaApp, ui: &mut egui::Ui, look: &crate::style::L
+                       app.t("tray.mouse_translation_read"),
+                   );
+               });
+          -    // On macOS the key is Cmd (or Control): see `mouse::selection_task`.
+          -    let ctrl_only = crate::widgets::shortcut_text(&app.t("options.advanced.mouse_ctrl_only"));
+          -    ui.checkbox(&mut d.mouse_mode.ctrl_only, ctrl_only);
+          -    hint(ui, look, &crate::widgets::shortcut_text(&app.t("options.advanced.mouse_ctrl_only_hint")));
+          +    if cfg!(windows) {
+          +        ui.checkbox(&mut d.mouse_mode.ctrl_only, app.t("options.advanced.mouse_modifier_only"));
+          +        ui.add_enabled_ui(d.mouse_mode.ctrl_only, |ui| {
+          +            let label = |modifier: MouseModifier| match modifier {
+          +                MouseModifier::CtrlOrAlt => app.t("options.advanced.mouse_modifier_ctrl_or_alt"),
+          +                _ => modifier.label().to_owned(),
+          +            };
+          +            row(ui, &app.t("options.advanced.mouse_modifier"), |ui| {
+          +                crate::dropdown::ComboBox::from_id_salt("mouse-mode-modifier")
+          +                    .width(CONTROL_W)
+          +                    .selected_text(label(d.mouse_mode.modifier))
+          +                    .show_ui(ui, |ui| {
+          +                        for modifier in MouseModifier::ALL {
+          +                            ui.selectable_value(&mut d.mouse_mode.modifier, modifier, label(modifier));
+          +                        }
+          +                    });
+          +            });
+          +        });
+          +        hint(ui, look, &app.t("options.advanced.mouse_modifier_hint"));
+          +    } else {
+          +        // On macOS the key is Cmd (or Control): see `mouse::selection_task`.
+          +        let ctrl_only = crate::widgets::shortcut_text(&app.t("options.advanced.mouse_ctrl_only"));
+          +        ui.checkbox(&mut d.mouse_mode.ctrl_only, ctrl_only);
+          +        hint(ui, look, &crate::widgets::shortcut_text(&app.t("options.advanced.mouse_ctrl_only_hint")));
+          +    }
+               ui.label(RichText::new(app.t("options.advanced.mouse_mode_note")).small().color(look.weak_text()));
+           }
+           
           diff --git a/crates/glossa-ui-egui/src/popup.rs b/crates/glossa-ui-egui/src/popup.rs
           index 8cc4ae3..1b50c10 100644
           --- a/crates/glossa-ui-egui/src/popup.rs
@@ -623,7 +865,7 @@ jobs:
           +    }
           +}
           diff --git a/docs/configuration.md b/docs/configuration.md
-          index e666c68..24ec4e7 100644
+          index e666c68..6f7218e 100644
           --- a/docs/configuration.md
           +++ b/docs/configuration.md
           @@ -378,6 +378,7 @@ One table per endpoint. Each becomes a translator of its own; its settings
@@ -634,6 +876,16 @@ jobs:
            | `transparency` | integer | `15` | Options → Appearance → Popup | 0 (opaque) to 90 percent. |
            | `frame_thickness` | number | `2.0` | Options → Appearance → Popup | Border width, 0–10 (the slider offers 0–8). |
            | `min_width` | number | `350.0` | Options → Appearance → Popup | Narrowest popup, in logical pixels, 80 up to `max_width`. |
+          @@ -477,7 +478,8 @@ Mouse mode*.
+           |---|---|---|---|
+           | `enabled` | bool | `false` | Mouse mode on. Also toggled by the `toggle_mouse_mode` action, which a tray click runs by default (see [`[tray]`](#tray)). |
+           | `behaviour` | `"show_icon"`, `"show_translation"`, `"show_translation_and_read"` | `"show_icon"` | After a selection: show a small button by the pointer, show the translation straight away, or show it and read it aloud. |
+          -| `ctrl_only` | bool | `false` | React only while Ctrl is held. |
+          +| `ctrl_only` | bool | `false` | Require a modifier. The original key name is retained for compatibility. On macOS this still means Ctrl or Cmd. |
+          +| `modifier` | `"ctrl"`, `"alt"`, `"shift"`, `"ctrl_or_alt"` | `"alt"` | Modifier required on Windows if `ctrl_only` is true. `"ctrl_or_alt"` accepts either Ctrl or Alt independently (both also work). Existing files without this field use Alt; other mouse-mode settings are preserved. |
+           | `tray_click_toggles` | bool | — | Old: read from older files and moved into `[tray] click` (`false` becomes `"show_main_window"`), then dropped. |
+           
+           ### `[tray]`
           GLOSSA_PATCH
           git apply --check outside-click.patch
           git apply outside-click.patch
@@ -647,6 +899,8 @@ jobs:
         run: cargo fetch --locked
       - name: Test configuration compatibility
         run: cargo test --release --locked --target "$TARGET" -p glossa-core popup_outside_click_is_opt_in_and_round_trips
+      - name: Test mouse modifier defaults and matching
+        run: cargo test --release --locked --target "$TARGET" -p glossa-core mouse_modifier
       - name: Build Windows x64
         run: cargo build --release --locked --target "$TARGET" -p glossa-ui-egui -p glossa-cli
       - name: Test outside-click window matching
@@ -663,11 +917,11 @@ jobs:
           cp -r sdk/python "dist/$NAME/sdk/"
           find "dist/$NAME" -name __pycache__ -prune -exec rm -rf {} +
           cp outside-click.patch "dist/$NAME/"
-          printf 'Custom unsigned build of Glossa 0.1.0; outside-click patch included.\n' > "dist/$NAME/CUSTOM-BUILD.txt"
+          printf 'Custom unsigned build of Glossa 0.1.0; outside-click and Ctrl/Alt/Shift/Ctrl-or-Alt patch included. Default modifier: Alt.\n' > "dist/$NAME/CUSTOM-BUILD.txt"
       - name: Upload the portable package
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: glossa-0.1.0-outside-click-windows-x64
-          path: dist/glossa-0.1.0-outside-click-windows-x64/
+          name: glossa-0.1.0-outside-click-modifiers-windows-x64
+          path: dist/glossa-0.1.0-outside-click-modifiers-windows-x64/
           if-no-files-found: error
           retention-days: 7
