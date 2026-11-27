@@ -1,0 +1,673 @@
+# Custom Glossa 0.1.0 Windows portable build (outside-click feature).
+# Save this file at .github/workflows/build-outside-click.yml in your fork.
+# It checks out the original uploaded source revision and applies the patch.
+name: Glossa 0.1.0 - outside click - Windows x64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      RUSTFLAGS: -C target-feature=+crt-static
+      CARGO_TERM_COLOR: always
+      NAME: glossa-0.1.0-outside-click-windows-x64
+    steps:
+      - name: Checkout the exact original source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: bropines/glossa
+          ref: 681ee269ca6236aa513da4506ff6885c32cb4720
+          persist-credentials: false
+      - name: Apply and verify the outside-click patch
+        run: |
+          cat > outside-click.patch <<'GLOSSA_PATCH'
+          diff --git a/crates/glossa-core/locales/ru.json b/crates/glossa-core/locales/ru.json
+          index 4219f28..2a36530 100644
+          --- a/crates/glossa-core/locales/ru.json
+          +++ b/crates/glossa-core/locales/ru.json
+          @@ -333,6 +333,7 @@
+               "options.appearance.transparency": "Прозрачность (0 - 90):",
+               "options.appearance.frame_thickness": "Толщина рамки:",
+               "options.appearance.auto_hide": "Скрывать через:",
+          +    "options.appearance.close_on_outside_click": "Закрывать окно режима мыши при щелчке вне его (вместо таймера)",
+               "options.appearance.seconds": "с",
+               "options.appearance.icons": "Значки:",
+               "options.appearance.icon_dictionary": "Показывать значок словаря",
+          diff --git a/crates/glossa-core/src/config.rs b/crates/glossa-core/src/config.rs
+          index 492c2ec..818f669 100644
+          --- a/crates/glossa-core/src/config.rs
+          +++ b/crates/glossa-core/src/config.rs
+          @@ -885,6 +885,8 @@ pub struct PopupConfig {
+               /// Hide after this many seconds without the pointer over it. 0 never
+               /// hides.
+               pub auto_hide_secs: u32,
+          +    /// Windows mouse-mode popups stay until a press outside their windows.
+          +    pub close_on_outside_click: bool,
+               /// 0 (opaque) to 90 percent transparent, as the classic slider went.
+               pub transparency: u8,
+               pub frame_thickness: f32,
+          @@ -931,6 +933,7 @@ fn default() -> Self {
+                       open_main_too: false,
+                       show_border: true,
+                       auto_hide_secs: 5,
+          +            close_on_outside_click: false,
+                       transparency: 15,
+                       frame_thickness: 2.0,
+                       icons: PopupIcons::default(),
+          @@ -2388,6 +2391,17 @@ fn a_partial_file_keeps_defaults_for_the_rest() {
+                   assert_eq!(c.appearance.popup.auto_hide_secs, 5);
+               }
+           
+          +    #[test]
+          +    fn popup_outside_click_is_opt_in_and_round_trips() {
+          +        let old = Config::from_toml("[appearance.popup]\nauto_hide_secs = 5\n").unwrap();
+          +        assert!(!old.appearance.popup.close_on_outside_click);
+          +        let mut cfg = old;
+          +        cfg.appearance.popup.close_on_outside_click = true;
+          +        let restored = Config::from_toml(&cfg.to_toml()).unwrap();
+          +        assert!(restored.appearance.popup.close_on_outside_click);
+          +        assert_eq!(restored.appearance.popup.auto_hide_secs, 5);
+          +    }
+          +
+               fn scratch(tag: &str) -> PathBuf {
+                   let dir = std::env::temp_dir().join(format!("glossa-cfg-{tag}-{}", std::process::id()));
+                   let _ = std::fs::remove_dir_all(&dir);
+          diff --git a/crates/glossa-core/src/locale.rs b/crates/glossa-core/src/locale.rs
+          index 9a4086c..890cb7f 100644
+          --- a/crates/glossa-core/src/locale.rs
+          +++ b/crates/glossa-core/src/locale.rs
+          @@ -958,6 +958,7 @@ fn english(key: &str) -> Option<&'static str> {
+               ("options.appearance.transparency", "Transparency (0 - 90):", Some("w:14:1145")),
+               ("options.appearance.frame_thickness", "Frame thickness:", Some("w:14:1146")),
+               ("options.appearance.auto_hide", "Auto-hide delay:", Some("w:14:1147")),
+          +    ("options.appearance.close_on_outside_click", "Close mouse-mode popup on outside click (instead of timer)", None),
+               ("options.appearance.seconds", "seconds", Some("w:14:1194")),
+               ("options.appearance.icons", "Icons:", Some("w:14:1137")),
+               ("options.appearance.icon_dictionary", "Show open dictionary icon", Some("w:14:1138")),
+          diff --git a/crates/glossa-platform/src/mouse.rs b/crates/glossa-platform/src/mouse.rs
+          index d704734..4384c27 100644
+          --- a/crates/glossa-platform/src/mouse.rs
+          +++ b/crates/glossa-platform/src/mouse.rs
+          @@ -29,6 +29,9 @@ pub enum Gesture {
+               Selected { at: (i32, i32), ctrl: bool },
+               /// A new PRIMARY selection with its text (Linux).
+               Text { text: String, at: Option<(i32, i32)> },
+          +    /// A Windows mouse button press, with the top-level HWND under the pointer.
+          +    /// Zero means no window. The click itself is never intercepted.
+          +    Pressed { window: isize },
+           }
+           
+           /// Runs until dropped.
+          @@ -38,7 +41,22 @@ pub struct MouseWatcher {
+           
+           impl MouseWatcher {
+               pub fn start(on_gesture: impl Fn(Gesture) + Send + 'static) -> crate::Result<MouseWatcher> {
+          -        Ok(MouseWatcher { imp: imp::Watcher::start(Box::new(on_gesture))? })
+          +        Self::start_with_presses(on_gesture, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)))
+          +    }
+          +
+          +    /// In Windows mouse mode, optionally report button presses as well as selections.
+          +    pub fn start_with_presses(
+          +        on_gesture: impl Fn(Gesture) + Send + 'static,
+          +        presses: std::sync::Arc<std::sync::atomic::AtomicBool>,
+          +    ) -> crate::Result<MouseWatcher> {
+          +        #[cfg(windows)]
+          +        let imp = imp::Watcher::start(Box::new(on_gesture), presses)?;
+          +        #[cfg(not(windows))]
+          +        let imp = {
+          +            let _ = presses;
+          +            imp::Watcher::start(Box::new(on_gesture))?
+          +        };
+          +        Ok(MouseWatcher { imp })
+               }
+           
+               /// Whether mouse mode can work in this session (Windows, macOS, X11), so
+          @@ -81,7 +99,8 @@ fn is_double(prev: ((i32, i32), u32), now: ((i32, i32), u32), double_ms: u32) ->
+           #[cfg(windows)]
+           mod imp {
+               use std::cell::RefCell;
+          -    use std::sync::mpsc;
+          +    use std::sync::atomic::{AtomicBool, Ordering};
+          +    use std::sync::{mpsc, Arc};
+               use std::thread::JoinHandle;
+           
+               use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
+          @@ -89,9 +108,9 @@ mod imp {
+               use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+               use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetDoubleClickTime, VK_CONTROL};
+               use windows::Win32::UI::WindowsAndMessaging::{
+          -        CallNextHookEx, GetMessageW, GetWindowThreadProcessId, PostThreadMessageW, SetWindowsHookExW,
+          -        UnhookWindowsHookEx, WindowFromPoint, MSG, MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+          -        WM_QUIT,
+          +        CallNextHookEx, GetAncestor, GetMessageW, GetWindowThreadProcessId, PostThreadMessageW, SetWindowsHookExW,
+          +        UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, MSG, MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_APP, WM_LBUTTONDOWN,
+          +        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN, WM_XBUTTONDOWN,
+               };
+           
+               use super::{is_double, is_drag, Gesture, Sink};
+          @@ -100,6 +119,7 @@ struct HookState {
+                   down: Option<(i32, i32)>,
+                   last_click: Option<((i32, i32), u32)>,
+                   double_ms: u32,
+          +        presses: Arc<AtomicBool>,
+                   /// Gestures seen by the hook, handed to the sink by the message loop.
+                   pending: Vec<Gesture>,
+               }
+          @@ -135,15 +155,32 @@ fn own_window_at(pt: POINT) -> bool {
+                       // valid for the duration of the call.
+                       let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+                       let msg = wparam.0 as u32;
+          -            if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP {
+          +            let pressed = matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN);
+          +            if pressed || msg == WM_LBUTTONUP {
+                           let at = (info.pt.x, info.pt.y);
+                           STATE.with(|s| {
+                               // Re-entered (the loop is draining): skip this event
+                               // rather than panic on a second borrow.
+                               let Ok(mut s) = s.try_borrow_mut() else { return };
+                               let Some(st) = s.as_mut() else { return };
+          -                    if msg == WM_LBUTTONDOWN {
+          -                        st.down = Some(at);
+          +                    if pressed {
+          +                        if msg == WM_LBUTTONDOWN {
+          +                            st.down = Some(at);
+          +                        }
+          +                        if st.presses.load(Ordering::Relaxed) {
+          +                            // Use the actual hit-tested native window, not a cursor position
+          +                            // sampled later (which may be on another monitor by then).
+          +                            // No title queries or GUI-thread calls inside the hook.
+          +                            let window = unsafe {
+          +                                let hwnd = WindowFromPoint(info.pt);
+          +                                let root = GetAncestor(hwnd, GA_ROOT);
+          +                                if root.is_invalid() { hwnd.0 as isize } else { root.0 as isize }
+          +                            };
+          +                            st.pending.push(Gesture::Pressed { window });
+          +                            unsafe {
+          +                                let _ = PostThreadMessageW(GetCurrentThreadId(), WM_GESTURE, WPARAM(0), LPARAM(0));
+          +                            }
+          +                        }
+                                   return;
+                               }
+                               let Some(down) = st.down.take() else { return };
+          @@ -178,7 +215,7 @@ pub struct Watcher {
+               }
+           
+               impl Watcher {
+          -        pub fn start(sink: Sink) -> crate::Result<Watcher> {
+          +        pub fn start(sink: Sink, presses: Arc<AtomicBool>) -> crate::Result<Watcher> {
+                       let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, String>>();
+                       let thread = std::thread::Builder::new()
+                           .name("glossa-mouse".into())
+          @@ -192,6 +229,7 @@ pub fn start(sink: Sink) -> crate::Result<Watcher> {
+                                           down: None,
+                                           last_click: None,
+                                           double_ms: GetDoubleClickTime(),
+          +                                presses,
+                                           pending: Vec::new(),
+                                       })
+                                   });
+          diff --git a/crates/glossa-ui-egui/src/actions.rs b/crates/glossa-ui-egui/src/actions.rs
+          index 6133ed7..df2bf28 100644
+          --- a/crates/glossa-ui-egui/src/actions.rs
+          +++ b/crates/glossa-ui-egui/src/actions.rs
+          @@ -5,7 +5,7 @@
+           //! runs on a short-lived thread and reports back as a [`Task`], so the UI
+           //! never stalls for the hundreds of milliseconds those take.
+           
+          -use std::time::Duration;
+          +use std::time::{Duration, Instant};
+           
+           use glossa_core::{Action, LangId, LangPair};
+           use glossa_engine::TranslateOptions;
+          @@ -26,7 +26,7 @@ pub enum Task {
+               /// A step failed; the error is put in words where it is shown.
+               Failed(glossa_core::Error),
+               /// Text selected with the mouse in mouse mode.
+          -    Mouse { text: String, cursor: Option<(i32, i32)> },
+          +    Mouse { text: String, cursor: Option<(i32, i32)>, observed_at: Instant },
+           }
+           
+           pub fn perform(app: &mut GlossaApp, action: Action, text: Option<String>) {
+          @@ -323,7 +323,14 @@ pub fn on_task(app: &mut GlossaApp, task: Task) {
+                   }
+                   Task::Done { message, error } => app.notify(message, error),
+                   Task::Failed(e) => app.report(&e),
+          -        Task::Mouse { text, cursor } => crate::mouse::on_selection(app, text, cursor),
+          +        Task::Mouse { text, cursor, observed_at } => {
+          +            // A slow accessibility read must not reopen a popup after a newer outside click.
+          +            if !crate::popup::outside_click_enabled(&app.cfg)
+          +                || (app.cfg.mouse_mode.enabled && app.last_mouse_outside_press.is_none_or(|at| observed_at > at))
+          +            {
+          +                crate::mouse::on_selection(app, text, cursor);
+          +            }
+          +        }
+               }
+           }
+           
+          diff --git a/crates/glossa-ui-egui/src/app.rs b/crates/glossa-ui-egui/src/app.rs
+          index f1549a4..956bbac 100644
+          --- a/crates/glossa-ui-egui/src/app.rs
+          +++ b/crates/glossa-ui-egui/src/app.rs
+          @@ -91,6 +91,7 @@ pub struct GlossaApp {
+               pub mouse_icon: Option<crate::mouse::MouseIcon>,
+               /// The last text mouse mode acted on, to ignore repeats.
+               pub last_mouse_text: Option<(String, Instant)>,
+          +    pub last_mouse_outside_press: Option<Instant>,
+               server: Option<glossa_engine::server::ServerHandle>,
+               pub server_error: Option<String>,
+               /// Where the long-lived parts go back when the GUI unloads.
+          @@ -232,6 +233,7 @@ pub fn new(
+                       mouse: Some(shell.mouse),
+                       mouse_icon: None,
+                       last_mouse_text: None,
+          +            last_mouse_outside_press: None,
+                       server: shell.server,
+                       server_error: shell.server_error,
+                       slot,
+          @@ -826,7 +828,11 @@ fn refresh_from_config(&mut self) {
+                   self.fonts.install_base(&self.ctx, &self.cfg.appearance.font_family, &self.look.theme);
+                   self.backdrop_dirty = true;
+                   self.backdrop_generation += 1;
+          -        let mouse_failed = self.mouse.as_mut().and_then(|m| m.sync(self.cfg.mouse_mode.enabled));
+          +        let close_on_click = crate::popup::outside_click_enabled(&self.cfg);
+          +        let mouse_failed = self.mouse.as_mut().and_then(|m| m.sync(self.cfg.mouse_mode.enabled, close_on_click));
+          +        if close_on_click && !self.cfg.mouse_mode.enabled {
+          +            crate::popup::dismiss_mouse(self);
+          +        }
+                   if let Some(e) = mouse_failed {
+                       let m = self.locale.fmt("mouse.failed", &e);
+                       self.notify(m, true);
+          @@ -1144,6 +1150,20 @@ fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+                   while let Ok(ev) = self.events.try_recv() {
+                       self.handle_event(ev);
+                   }
+          +        // Process button presses before accepting completed selection reads.
+          +        for (g, observed_at) in self.mouse.as_ref().map(|m| m.poll()).unwrap_or_default() {
+          +            if let glossa_platform::mouse::Gesture::Pressed { window } = g {
+          +                crate::popup::on_mouse_press(self, window, observed_at);
+          +                continue;
+          +            }
+          +            let (cfg, tx, ctx) = (self.cfg.clone(), self.tasks_tx.clone(), self.ctx.clone());
+          +            std::thread::spawn(move || {
+          +                if let Some(task) = crate::mouse::selection_task(&cfg, g, observed_at) {
+          +                    let _ = tx.send(task);
+          +                    ctx.request_repaint();
+          +                }
+          +            });
+          +        }
+                   while let Ok(task) = self.tasks.try_recv() {
+                       crate::actions::on_task(self, task);
+                   }
+          @@ -1161,16 +1181,6 @@ fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+                   for e in tray_events {
+                       crate::tray::handle(self, e);
+                   }
+          -        // Mouse mode: read the selection on a worker, as the hotkeys do.
+          -        for g in self.mouse.as_ref().map(|m| m.poll()).unwrap_or_default() {
+          -            let (cfg, tx, ctx) = (self.cfg.clone(), self.tasks_tx.clone(), self.ctx.clone());
+          -            std::thread::spawn(move || {
+          -                if let Some(task) = crate::mouse::selection_task(&cfg, g) {
+          -                    let _ = tx.send(task);
+          -                    ctx.request_repaint();
+          -                }
+          -            });
+          -        }
+           
+                   // Instant translation: after a pause in typing.
+                   if self.cfg.general.instant_translation {
+          diff --git a/crates/glossa-ui-egui/src/main.rs b/crates/glossa-ui-egui/src/main.rs
+          index 3a0faab..61c84c0 100644
+          --- a/crates/glossa-ui-egui/src/main.rs
+          +++ b/crates/glossa-ui-egui/src/main.rs
+          @@ -601,7 +601,8 @@ fn toggle_mouse_mode(shell: &mut Shell) {
+           /// Start or stop mouse mode's watcher; a failure is queued for the GUI to
+           /// show.
+           fn sync_mouse_mode(shell: &mut Shell, on: bool) {
+          -    if let Some(e) = shell.mouse.sync(on) {
+          +    let close_on_click = popup::outside_click_enabled(&shell.engine.config());
+          +    if let Some(e) = shell.mouse.sync(on, close_on_click) {
+                   let message = shell.engine.locale().fmt("mouse.failed", &e);
+                   shell.pending.push(tray::Pending::Task(actions::Task::Done { message, error: true }));
+               }
+          @@ -809,9 +810,18 @@ fn collect_wake_events(shell: &mut Shell, events: &std::sync::mpsc::Receiver<glo
+                       }
+                   }
+               }
+          -    for g in shell.mouse.poll() {
+          +    for (g, observed_at) in shell.mouse.poll() {
+          +        let cfg = shell.engine.config();
+          +        if matches!(g, glossa_platform::mouse::Gesture::Pressed { .. }) {
+          +            // No popup exists in the unloaded shell. Discard a selection read
+          +            // queued before the click rather than reopening it on startup.
+          +            if popup::outside_click_enabled(&cfg) {
+          +                shell.pending.retain(|p| !matches!(p, tray::Pending::Task(actions::Task::Mouse { .. })));
+          +            }
+          +            continue;
+          +        }
+                   // Read now, before any window exists (see `read_selection`).
+          -        if let Some(task) = mouse::selection_task(&shell.engine.config(), g) {
+          +        if let Some(task) = mouse::selection_task(&cfg, g, observed_at) {
+                       shell.pending.push(tray::Pending::Task(task));
+                   }
+               }
+          @@ -831,6 +841,8 @@ fn collect_wake_events(shell: &mut Shell, events: &std::sync::mpsc::Receiver<glo
+                               t.set_locale(&shell.engine.locale());
+                               t.set_panels(tray_panels(&shell.engine));
+                           }
+          +                let enabled = shell.engine.config().mouse_mode.enabled;
+          +                sync_mouse_mode(shell, enabled);
+                           if matches!(ev, glossa_engine::Event::ModulesReloaded) {
+                               // Panel hotkeys follow which modules may run.
+                               register_hotkeys(shell);
+          diff --git a/crates/glossa-ui-egui/src/mouse.rs b/crates/glossa-ui-egui/src/mouse.rs
+          index 2db94e5..2225111 100644
+          --- a/crates/glossa-ui-egui/src/mouse.rs
+          +++ b/crates/glossa-ui-egui/src/mouse.rs
+          @@ -11,7 +11,9 @@
+           //! moves between the shell and the GUI), so it works while the graphics are
+           //! unloaded.
+           
+          +use std::sync::atomic::{AtomicBool, Ordering};
+           use std::sync::mpsc::{self, Receiver, Sender};
+          +use std::sync::Arc;
+           use std::time::{Duration, Instant};
+           
+           use egui::{vec2, Sense};
+          @@ -26,8 +28,9 @@
+           /// The watcher and the channel its gestures arrive on.
+           pub struct MouseHub {
+               watcher: Option<MouseWatcher>,
+          -    tx: Sender<Gesture>,
+          -    rx: Receiver<Gesture>,
+          +    tx: Sender<(Gesture, Instant)>,
+          +    rx: Receiver<(Gesture, Instant)>,
+          +    presses: Arc<AtomicBool>,
+               wake: WakeFn,
+               /// Why the watcher did not start, the last time it was asked to; shown
+               /// in Options → Advanced until it starts.
+          @@ -40,7 +43,7 @@ pub struct MouseHub {
+           impl MouseHub {
+               pub fn new(wake: WakeFn) -> MouseHub {
+                   let (tx, rx) = mpsc::channel();
+          -        MouseHub { watcher: None, tx, rx, wake, error: None, wanted: false }
+          +        MouseHub { watcher: None, tx, rx, presses: Arc::new(AtomicBool::new(false)), wake, error: None, wanted: false }
+               }
+           
+               /// Whether mouse mode can work on this system at all.
+          @@ -61,16 +64,20 @@ pub fn error(&self) -> Option<&str> {
+               /// Start or stop watching to match the setting. Returns the reason when
+               /// it was switched on just now and could not start, for the caller to
+               /// tell the user.
+          -    pub fn sync(&mut self, enabled: bool) -> Option<String> {
+          +    pub fn sync(&mut self, enabled: bool, close_on_outside_click: bool) -> Option<String> {
+          +        self.presses.store(enabled && close_on_outside_click, Ordering::Relaxed);
+                   let newly = enabled && !self.wanted;
+                   self.wanted = enabled;
+                   match (enabled, self.watcher.is_some()) {
+                       (true, false) => {
+                           let (tx, wake) = (self.tx.clone(), self.wake.clone());
+          -                match MouseWatcher::start(move |g| {
+          -                    let _ = tx.send(g);
+          -                    wake();
+          -                }) {
+          +                match MouseWatcher::start_with_presses(
+          +                    move |g| {
+          +                        let _ = tx.send((g, Instant::now()));
+          +                        wake();
+          +                    },
+          +                    self.presses.clone(),
+          +                ) {
+                               Ok(w) => {
+                                   self.watcher = Some(w);
+                                   self.error = None;
+          @@ -95,7 +102,7 @@ pub fn sync(&mut self, enabled: bool) -> Option<String> {
+                   }
+               }
+           
+          -    pub fn poll(&self) -> Vec<Gesture> {
+          +    pub fn poll(&self) -> Vec<(Gesture, Instant)> {
+                   self.rx.try_iter().collect()
+               }
+           }
+          @@ -103,9 +110,10 @@ pub fn poll(&self) -> Vec<Gesture> {
+           /// Turn a gesture into the selected text, or nothing. Blocks for a moment
+           /// (the application finishes updating its selection after the button comes
+           /// up); call it off the UI thread.
+          -pub fn selection_task(cfg: &Config, gesture: Gesture) -> Option<Task> {
+          +pub fn selection_task(cfg: &Config, gesture: Gesture, observed_at: Instant) -> Option<Task> {
+               let m = &cfg.mouse_mode;
+               let (text, cursor) = match gesture {
+          +        Gesture::Pressed { .. } => return None,
+                   Gesture::Selected { at, ctrl } => {
+                       if m.ctrl_only && !ctrl {
+                           return None;
+          @@ -131,7 +139,7 @@ pub fn selection_task(cfg: &Config, gesture: Gesture) -> Option<Task> {
+               if text.is_empty() || text.chars().count() > 5000 {
+                   return None;
+               }
+          -    Some(Task::Mouse { text, cursor })
+          +    Some(Task::Mouse { text, cursor, observed_at })
+           }
+           
+           /// A small button by the pointer that opens the translation when clicked.
+          @@ -154,10 +162,10 @@ pub fn on_selection(app: &mut GlossaApp, text: String, cursor: Option<(i32, i32)
+               }
+               app.last_mouse_text = Some((text.clone(), Instant::now()));
+               match app.cfg.mouse_mode.behaviour {
+          -        MouseBehaviour::ShowTranslation => crate::popup::open(app, text, cursor),
+          +        MouseBehaviour::ShowTranslation => crate::popup::open_mouse(app, text, cursor),
+                   MouseBehaviour::ShowTranslationAndRead => {
+                       app.speak(&text, LangId::AUTO);
+          -            crate::popup::open(app, text, cursor);
+          +            crate::popup::open_mouse(app, text, cursor);
+                   }
+                   MouseBehaviour::ShowIcon => {
+                       let (x, y) = cursor.or_else(glossa_platform::window::cursor_position).unwrap_or((200, 200));
+          @@ -204,7 +212,7 @@ pub fn show_icon(app: &mut GlossaApp, ctx: &egui::Context) {
+               });
+               app.float_child(ICON_TITLE);
+               if clicked {
+          -        crate::popup::open(app, icon.text, icon.cursor);
+          +        crate::popup::open_mouse(app, icon.text, icon.cursor);
+                   return;
+               }
+               // Keep it while the pointer is over it.
+          diff --git a/crates/glossa-ui-egui/src/options.rs b/crates/glossa-ui-egui/src/options.rs
+          index 74ef34d..9355155 100644
+          --- a/crates/glossa-ui-egui/src/options.rs
+          +++ b/crates/glossa-ui-egui/src/options.rs
+          @@ -2029,6 +2029,8 @@ fn appearance(app: &mut GlossaApp, ui: &mut egui::Ui, st: &mut OptionsState) {
+                       ui.add(egui::Slider::new(&mut p.shade, 0..=90));
+                   });
+                   hint(ui, &look, &app.t("options.appearance.popup_shade_hint"));
+          +        #[cfg(windows)]
+          +        ui.checkbox(&mut p.close_on_outside_click, app.t("options.appearance.close_on_outside_click"));
+                   row(ui, &app.t("options.appearance.auto_hide"), |ui| {
+                       ui.label(app.t("options.appearance.seconds"));
+                       ui.add(egui::DragValue::new(&mut p.auto_hide_secs).range(0..=600));
+          diff --git a/crates/glossa-ui-egui/src/popup.rs b/crates/glossa-ui-egui/src/popup.rs
+          index 8cc4ae3..1b50c10 100644
+          --- a/crates/glossa-ui-egui/src/popup.rs
+          +++ b/crates/glossa-ui-egui/src/popup.rs
+          @@ -66,6 +66,10 @@ pub struct PopupState {
+               pub favorite: bool,
+               /// A result from the OCR watch, shown without a translation round trip.
+               pub from_ocr: bool,
+          +    /// This popup came from mouse mode, rather than a hotkey or OCR.
+          +    pub from_mouse: bool,
+          +    /// Native handles of the popup and its language menu, for Windows hit testing.
+          +    native_windows: [Option<isize>; 2],
+               /// The direction asked for: automatic (smart) unless a target was
+               /// picked in the header, or the languages swapped there.
+               pub pair: LangPair,
+          @@ -125,11 +129,53 @@ pub fn open(app: &mut GlossaApp, text: String, cursor: Option<(i32, i32)>) {
+                   hovered: false,
+                   favorite: false,
+                   from_ocr: false,
+          +        from_mouse: false,
+          +        native_windows: [None, None],
+                   pair,
+               });
+               app.ctx.request_repaint();
+           }
+           
+          +/// Open the ordinary translation popup, marking its mouse-mode origin.
+          +pub fn open_mouse(app: &mut GlossaApp, text: String, cursor: Option<(i32, i32)>) {
+          +    if text.trim().is_empty() {
+          +        return;
+          +    }
+          +    open(app, text, cursor);
+          +    if let Some(p) = app.popup.as_mut() {
+          +        p.from_mouse = true;
+          +    }
+          +}
+          +
+          +/// The new option is Windows-only; hotkey and OCR popups retain their timer.
+          +pub fn outside_click_enabled(cfg: &glossa_core::Config) -> bool {
+          +    cfg!(windows) && cfg.appearance.popup.close_on_outside_click
+          +}
+          +
+          +fn is_outside(window: isize, inside: &[Option<isize>; 2]) -> bool {
+          +    !inside.contains(&Some(window))
+          +}
+          +
+          +pub fn dismiss_mouse(app: &mut GlossaApp) {
+          +    if app.popup.as_ref().is_some_and(|p| p.from_mouse) {
+          +        app.popup = None;
+          +        crate::dropdown::close(&app.ctx, target_menu_id());
+          +        app.last_mouse_text = None;
+          +        app.ctx.request_repaint();
+          +    }
+          +}
+          +
+          +pub fn on_mouse_press(app: &mut GlossaApp, window: isize, observed_at: Instant) {
+          +    if !outside_click_enabled(&app.cfg) {
+          +        return;
+          +    }
+          +    if app.popup.as_ref().is_some_and(|p| p.from_mouse && !is_outside(window, &p.native_windows)) {
+          +        return;
+          +    }
+          +    app.last_mouse_outside_press = Some(observed_at);
+          +    dismiss_mouse(app);
+          +}
+          +
+           /// Show a ready-made result (from the OCR watch) in the popup.
+           pub fn show_text(app: &mut GlossaApp, source: String, outcome: Option<Arc<TranslationOutcome>>, near: (i32, i32)) {
+               app.fonts.ensure(&app.ctx, &source);
+          @@ -165,6 +211,8 @@ pub fn show_text(app: &mut GlossaApp, source: String, outcome: Option<Arc<Transl
+                   hovered: false,
+                   favorite: false,
+                   from_ocr: true,
+          +        from_mouse: false,
+          +        native_windows: [None, None],
+                   pair: popup_pair(app),
+               });
+               app.ctx.request_repaint();
+          @@ -317,6 +365,9 @@ fn popup_radius(look: &crate::style::Look) -> f32 {
+           /// Auto-hide.
+           pub fn tick(app: &mut GlossaApp) {
+               let Some(p) = app.popup.as_ref() else { return };
+          +    if p.from_mouse && outside_click_enabled(&app.cfg) {
+          +        return;
+          +    }
+               let delay = app.cfg.appearance.popup.auto_hide_secs;
+               if p.pinned || p.hovered || p.busy || delay == 0 {
+                   return;
+          @@ -421,6 +472,19 @@ pub fn show(app: &mut GlossaApp, ctx: &egui::Context) {
+                       }
+                   }
+               }
+          +    if state.from_mouse && outside_click_enabled(&app.cfg) {
+          +        // Cache HWNDs on the GUI thread. The separate language-list viewport
+          +        // is part of the popup's controls and must not dismiss its parent.
+          +        let menu = target_menu_id();
+          +        state.native_windows = [
+          +            glossa_platform::window::own_window_by_title(POPUP_TITLE),
+          +            if crate::dropdown::is_open(ctx, menu) {
+          +                glossa_platform::window::own_window_by_title(&format!("Glossa list {:016x}", menu.value()))
+          +            } else {
+          +                None
+          +            },
+          +        ];
+          +    }
+               app.popup = Some(state);
+           }
+           
+          @@ -1061,3 +1125,18 @@ fn service_names_are_shortened_for_the_header() {
+                   assert_eq!(short_service("Yandex"), "Yandex");
+               }
+           }
+          +
+          +#[cfg(test)]
+          +mod outside_click_tests {
+          +    use super::is_outside;
+          +
+          +    #[test]
+          +    fn inside_popup_and_its_language_menu_are_exempt() {
+          +        let inside = [Some(10), Some(20)];
+          +        assert!(!is_outside(10, &inside));
+          +        assert!(!is_outside(20, &inside));
+          +        assert!(is_outside(30, &inside));
+          +        assert!(is_outside(0, &inside));
+          +        assert!(is_outside(20, &[Some(10), None]));
+          +    }
+          +}
+          diff --git a/docs/configuration.md b/docs/configuration.md
+          index e666c68..24ec4e7 100644
+          --- a/docs/configuration.md
+          +++ b/docs/configuration.md
+          @@ -378,6 +378,7 @@ One table per endpoint. Each becomes a translator of its own; its settings
+           | `open_main_too` | bool | `false` | Options → Appearance → Popup | Show the main window, with the same text, whenever the popup opens. It does not take the focus. |
+           | `show_border` | bool | `true` | Options → Appearance → Popup | Draw the coloured border. |
+           | `auto_hide_secs` | integer | `5` | Options → Appearance → Popup | Hide after this many seconds without the pointer over it, 0–600. `0` never hides. |
+          +| `close_on_outside_click` | bool | `false` | Options → Appearance → Popup (Windows) | For mouse-mode translation popups, ignore the timer and close on a mouse press outside the popup and its language menu, even if dragged. Hotkey and OCR popups are unchanged. |
+           | `transparency` | integer | `15` | Options → Appearance → Popup | 0 (opaque) to 90 percent. |
+           | `frame_thickness` | number | `2.0` | Options → Appearance → Popup | Border width, 0–10 (the slider offers 0–8). |
+           | `min_width` | number | `350.0` | Options → Appearance → Popup | Narrowest popup, in logical pixels, 80 up to `max_width`. |
+          GLOSSA_PATCH
+          git apply --check outside-click.patch
+          git apply outside-click.patch
+          git diff --check
+      - name: Install the pinned Rust compiler
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: '1.99.1'
+          targets: x86_64-pc-windows-msvc
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+      - name: Test configuration compatibility
+        run: cargo test --release --locked --target "$TARGET" -p glossa-core popup_outside_click_is_opt_in_and_round_trips
+      - name: Build Windows x64
+        run: cargo build --release --locked --target "$TARGET" -p glossa-ui-egui -p glossa-cli
+      - name: Test outside-click window matching
+        run: cargo test --release --locked --target "$TARGET" -p glossa-ui-egui --bin glossa outside_click_tests
+      - name: Smoke test
+        run: '"target/$TARGET/release/glossa-cli.exe" --home "$RUNNER_TEMP/glossa-smoke" services -c translate'
+      - name: Stage portable package
+        run: |
+          mkdir -p "dist/$NAME/examples/modules" "dist/$NAME/sdk"
+          cp "target/$TARGET/release/glossa.exe" "target/$TARGET/release/glossa-cli.exe" "dist/$NAME/"
+          cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE NOTICE packaging/portable.txt "dist/$NAME/"
+          python scripts/third-party-notices.py --target "$TARGET" -o "dist/$NAME/THIRD-PARTY-NOTICES.txt"
+          cp -r modules/js modules/python "dist/$NAME/examples/modules/"
+          cp -r sdk/python "dist/$NAME/sdk/"
+          find "dist/$NAME" -name __pycache__ -prune -exec rm -rf {} +
+          cp outside-click.patch "dist/$NAME/"
+          printf 'Custom unsigned build of Glossa 0.1.0; outside-click patch included.\n' > "dist/$NAME/CUSTOM-BUILD.txt"
+      - name: Upload the portable package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: glossa-0.1.0-outside-click-windows-x64
+          path: dist/glossa-0.1.0-outside-click-windows-x64/
+          if-no-files-found: error
+          retention-days: 7
