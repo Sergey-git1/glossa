@@ -1,7 +1,7 @@
 # Custom Glossa 0.1.0 Windows portable build (outside-click feature).
 # Save this file at .github/workflows/build-outside-click.yml in your fork.
 # It checks out the original uploaded source revision and applies the patch.
-name: Glossa 0.1.0 - outside click + modifiers (Ctrl or Alt) - Windows x64
+name: Glossa 0.1.0 - mouse clipboard fallback - Windows x64
 
 on:
   workflow_dispatch:
@@ -20,7 +20,7 @@ jobs:
       TARGET: x86_64-pc-windows-msvc
       RUSTFLAGS: -C target-feature=+crt-static
       CARGO_TERM_COLOR: always
-      NAME: glossa-0.1.0-outside-click-modifiers-windows-x64
+      NAME: glossa-0.1.0-mouse-clipboard-windows-x64
     steps:
       - name: Checkout the exact original source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -890,6 +890,205 @@ jobs:
           git apply --check outside-click.patch
           git apply outside-click.patch
           git diff --check
+      - name: Apply mouse clipboard fallback patch
+        run: |
+          cat > mouse-clipboard-fallback.patch <<'GLOSSA_CLIPBOARD_PATCH'
+          diff --git a/crates/glossa-core/locales/ru.json b/crates/glossa-core/locales/ru.json
+          index 253168c..cec8925 100644
+          --- a/crates/glossa-core/locales/ru.json
+          +++ b/crates/glossa-core/locales/ru.json
+          @@ -461,6 +461,9 @@
+               "options.advanced.mouse_modifier": "Клавиша-модификатор:",
+               "options.advanced.mouse_modifier_ctrl_or_alt": "Ctrl или Alt",
+               "options.advanced.mouse_modifier_hint": "Удерживайте выбранную клавишу до конца выделения текста. Для Ctrl или Alt достаточно любой из них. Обычное выделение не трогается.",
+          +    "options.advanced.mouse_clipboard_fallback": "Резервный захват текста через Ctrl+C",
+          +    "options.advanced.mouse_clipboard_fallback_hint": "Только при срабатывании режима мыши, если UI Automation не получила текст. Glossa пытается восстановить буфер обмена. Без обязательного модификатора копирование возможно и при обычном выделении. В распознанных терминалах Ctrl+C не отправляется.",
+          +    "options.advanced.mouse_mode_fallback_note": "Режим мыши сначала читает выделение напрямую, затем при необходимости использует Ctrl+C. Значок в трее может включать и выключать режим мыши.",
+               "options.advanced.api_keys": "Ключи API",
+               "options.advanced.ocr_key": "Ключ API для OCR:",
+               "options.advanced.browser_default": "системный",
+          diff --git a/crates/glossa-core/src/config.rs b/crates/glossa-core/src/config.rs
+          index 6b15987..df08608 100644
+          --- a/crates/glossa-core/src/config.rs
+          +++ b/crates/glossa-core/src/config.rs
+          @@ -1316,6 +1316,8 @@ pub struct MouseMode {
+               pub ctrl_only: bool,
+               /// Which modifier is required on Windows when `ctrl_only` is enabled.
+               pub modifier: MouseModifier,
+          +    /// Allow a synthetic Ctrl+C after an unsuccessful UI Automation read in Windows mouse mode.
+          +    pub clipboard_fallback: bool,
+               /// The old switch for the tray click (`false`: the click opens the main
+               /// window instead of toggling mouse mode). Read from old files and moved
+               /// into [`TrayConfig::click`] on load; never written back.
+          @@ -1330,11 +1332,19 @@ fn default() -> Self {
+                       behaviour: MouseBehaviour::ShowIcon,
+                       ctrl_only: false,
+                       modifier: MouseModifier::default(),
+          +            clipboard_fallback: false,
+                       tray_click_toggles: None,
+                   }
+               }
+           }
+           
+          +impl MouseMode {
+          +    /// Mouse mode is silent unless the user explicitly enables the Windows fallback.
+          +    pub fn selection_copy_action(&self) -> CopyAction {
+          +        if self.clipboard_fallback { CopyAction::CtrlC } else { CopyAction::AccessibilityOnly }
+          +    }
+          +}
+          +
+           /// The held key (or either of two keys) for mouse-mode selections on Windows.
+           #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+           #[serde(rename_all = "snake_case")]
+          @@ -2466,6 +2476,23 @@ fn mouse_modifier_defaults_to_alt_and_preserves_existing_settings() {
+                   }
+               }
+           
+          +    #[test]
+          +    fn mouse_clipboard_fallback_is_opt_in_and_round_trips() {
+          +        let mut cfg = Config::from_toml(
+          +            "[mouse_mode]\nenabled = true\nctrl_only = true\nmodifier = \"alt\"\n[appearance.popup]\nclose_on_outside_click = true\n",
+          +        )
+          +        .unwrap();
+          +        assert!(!cfg.mouse_mode.clipboard_fallback);
+          +        assert_eq!(cfg.mouse_mode.selection_copy_action(), CopyAction::AccessibilityOnly);
+          +        cfg.mouse_mode.clipboard_fallback = true;
+          +        let restored = Config::from_toml(&cfg.to_toml()).unwrap();
+          +        assert_eq!(restored.mouse_mode, cfg.mouse_mode);
+          +        assert_eq!(restored.mouse_mode.selection_copy_action(), CopyAction::CtrlC);
+          +        assert!(restored.mouse_mode.enabled && restored.mouse_mode.ctrl_only);
+          +        assert_eq!(restored.mouse_mode.modifier, MouseModifier::Alt);
+          +        assert!(restored.appearance.popup.close_on_outside_click);
+          +    }
+          +
+               #[test]
+               fn mouse_modifier_matches_held_key() {
+                   // Each entry contains expected outcomes in the order of ALL:
+          diff --git a/crates/glossa-core/src/locale.rs b/crates/glossa-core/src/locale.rs
+          index 11d29c2..57ec897 100644
+          --- a/crates/glossa-core/src/locale.rs
+          +++ b/crates/glossa-core/src/locale.rs
+          @@ -1115,6 +1115,17 @@ fn english(key: &str) -> Option<&'static str> {
+                   "Hold the selected key until you finish selecting text. For Ctrl or Alt, either key is enough. Ordinary selections are left alone.",
+                   None,
+               ),
+          +    ("options.advanced.mouse_clipboard_fallback", "Fallback text capture via Ctrl+C", None),
+          +    (
+          +        "options.advanced.mouse_clipboard_fallback_hint",
+          +        "Only when mouse mode is triggered and UI Automation cannot read the selection. Glossa tries to restore the clipboard afterwards. With no modifier required, ordinary selections can also trigger copying. No copy keystroke in recognised terminals.",
+          +        None,
+          +    ),
+          +    (
+          +        "options.advanced.mouse_mode_fallback_note",
+          +        "Mouse mode reads text directly first, then tries Ctrl+C if needed. The tray icon can toggle mouse mode.",
+          +        None,
+          +    ),
+               (
+                   "options.advanced.mouse_ctrl_only_hint",
+                   "Only a selection made with Ctrl held down is translated; ordinary selections are left alone.",
+          diff --git a/crates/glossa-platform/src/selection.rs b/crates/glossa-platform/src/selection.rs
+          index 9b944e1..70366b4 100644
+          --- a/crates/glossa-platform/src/selection.rs
+          +++ b/crates/glossa-platform/src/selection.rs
+          @@ -141,7 +141,14 @@ pub fn capture_selection(opts: &CaptureOptions) -> Result<Option<String>> {
+                           "a terminal: no copy keystroke (Ctrl+C would interrupt it)");
+                       return Ok(None);
+                   }
+          -        copy_via_clipboard(&CaptureOptions { copy_action: action, ..opts.clone() })
+          +        tracing::debug!(copy_action = ?action, "UI Automation returned no selection; trying clipboard copy");
+          +        let result = copy_via_clipboard(&CaptureOptions { copy_action: action, ..opts.clone() });
+          +        tracing::debug!(
+          +            chars = result.as_ref().ok().and_then(|text| text.as_ref()).map(|text| text.chars().count()),
+          +            failed = result.is_err(),
+          +            "clipboard copy finished"
+          +        );
+          +        result
+               }
+               #[cfg(target_os = "macos")]
+               {
+          diff --git a/crates/glossa-ui-egui/src/mouse.rs b/crates/glossa-ui-egui/src/mouse.rs
+          index b9bea39..91a136c 100644
+          --- a/crates/glossa-ui-egui/src/mouse.rs
+          +++ b/crates/glossa-ui-egui/src/mouse.rs
+          @@ -2,8 +2,8 @@
+           //!
+           //! The watcher (`glossa_platform::mouse`) reports gestures that may have
+           //! selected something; [`selection_task`] then reads the selection through UI
+          -//! Automation only — never a synthetic Ctrl+C, which on every drag would
+          -//! clobber the clipboard and send keystrokes to whatever is under the mouse.
+          +//! Automation by default. Windows users may opt into the existing synthetic
+          +//! Ctrl+C fallback, with clipboard restoration, for inaccessible selections.
+           //! What happens next follows `mouse_mode.behaviour`: a small button by the
+           //! pointer (the classic default), the popup at once, or the popup read aloud.
+           //!
+          @@ -112,6 +112,9 @@ pub fn poll(&self) -> Vec<(Gesture, Instant)> {
+           /// up); call it off the UI thread.
+           pub fn selection_task(cfg: &Config, gesture: Gesture, observed_at: Instant) -> Option<Task> {
+               let m = &cfg.mouse_mode;
+          +    if !m.enabled {
+          +        return None;
+          +    }
+               let (text, cursor) = match gesture {
+                   Gesture::Pressed { .. } => return None,
+                   Gesture::Selected { at, ctrl, alt, shift } => {
+          @@ -122,7 +125,14 @@ pub fn selection_task(cfg: &Config, gesture: Gesture, observed_at: Instant) -> O
+                       }
+                       std::thread::sleep(Duration::from_millis(60));
+                       let mut quiet = cfg.clone();
+          -            quiet.advanced.copy_action = CopyAction::AccessibilityOnly;
+          +            quiet.advanced.copy_action = if cfg!(windows) {
+          +                m.selection_copy_action()
+          +            } else {
+          +                CopyAction::AccessibilityOnly
+          +            };
+          +            // Never interrupt a terminal with an automatic Ctrl+C.
+          +            quiet.advanced.terminal_copy_action = CopyAction::AccessibilityOnly;
+          +            tracing::debug!(copy_action = ?quiet.advanced.copy_action, "mouse selection capture policy");
+                       match crate::actions::read_selection(&quiet, Action::ShowPopup)? {
+                           Task::Selection { text: Some(t), .. } => (t, Some(at)),
+                           _ => return None,
+          diff --git a/crates/glossa-ui-egui/src/options.rs b/crates/glossa-ui-egui/src/options.rs
+          index 5711021..7775731 100644
+          --- a/crates/glossa-ui-egui/src/options.rs
+          +++ b/crates/glossa-ui-egui/src/options.rs
+          @@ -2379,13 +2379,20 @@ fn mouse_mode_options(app: &GlossaApp, ui: &mut egui::Ui, look: &crate::style::L
+                       });
+                   });
+                   hint(ui, look, &app.t("options.advanced.mouse_modifier_hint"));
+          +        ui.checkbox(&mut d.mouse_mode.clipboard_fallback, app.t("options.advanced.mouse_clipboard_fallback"));
+          +        hint(ui, look, &app.t("options.advanced.mouse_clipboard_fallback_hint"));
+               } else {
+                   // On macOS the key is Cmd (or Control): see `mouse::selection_task`.
+                   let ctrl_only = crate::widgets::shortcut_text(&app.t("options.advanced.mouse_ctrl_only"));
+                   ui.checkbox(&mut d.mouse_mode.ctrl_only, ctrl_only);
+                   hint(ui, look, &crate::widgets::shortcut_text(&app.t("options.advanced.mouse_ctrl_only_hint")));
+               }
+          -    ui.label(RichText::new(app.t("options.advanced.mouse_mode_note")).small().color(look.weak_text()));
+          +    let note = if cfg!(windows) && d.mouse_mode.clipboard_fallback {
+          +        "options.advanced.mouse_mode_fallback_note"
+          +    } else {
+          +        "options.advanced.mouse_mode_note"
+          +    };
+          +    ui.label(RichText::new(app.t(note)).small().color(look.weak_text()));
+           }
+           
+           fn ocr(app: &mut GlossaApp, ui: &mut egui::Ui, st: &mut OptionsState) {
+          diff --git a/docs/configuration.md b/docs/configuration.md
+          index 6f7218e..17e94d3 100644
+          --- a/docs/configuration.md
+          +++ b/docs/configuration.md
+          @@ -480,6 +480,7 @@ Mouse mode*.
+           | `behaviour` | `"show_icon"`, `"show_translation"`, `"show_translation_and_read"` | `"show_icon"` | After a selection: show a small button by the pointer, show the translation straight away, or show it and read it aloud. |
+           | `ctrl_only` | bool | `false` | Require a modifier. The original key name is retained for compatibility. On macOS this still means Ctrl or Cmd. |
+           | `modifier` | `"ctrl"`, `"alt"`, `"shift"`, `"ctrl_or_alt"` | `"alt"` | Modifier required on Windows if `ctrl_only` is true. `"ctrl_or_alt"` accepts either Ctrl or Alt independently (both also work). Existing files without this field use Alt; other mouse-mode settings are preserved. |
+          +| `clipboard_fallback` | bool | `false` | Windows mouse mode only: try Ctrl+C when UI Automation returns no selection, then restore the clipboard (best effort). Follows the existing mouse-mode modifier; recognised terminals never receive the synthetic copy. Uses `advanced.copy_wait_ms`. |
+           | `tray_click_toggles` | bool | — | Old: read from older files and moved into `[tray] click` (`false` becomes `"show_main_window"`), then dropped. |
+           
+           ### `[tray]`
+          GLOSSA_CLIPBOARD_PATCH
+          git apply --check mouse-clipboard-fallback.patch
+          git apply mouse-clipboard-fallback.patch
+          git diff --check
       - name: Install the pinned Rust compiler
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
@@ -901,6 +1100,8 @@ jobs:
         run: cargo test --release --locked --target "$TARGET" -p glossa-core popup_outside_click_is_opt_in_and_round_trips
       - name: Test mouse modifier defaults and matching
         run: cargo test --release --locked --target "$TARGET" -p glossa-core mouse_modifier
+      - name: Test mouse clipboard fallback configuration
+        run: cargo test --release --locked --target "$TARGET" -p glossa-core mouse_clipboard_fallback_is_opt_in_and_round_trips
       - name: Build Windows x64
         run: cargo build --release --locked --target "$TARGET" -p glossa-ui-egui -p glossa-cli
       - name: Test outside-click window matching
@@ -916,12 +1117,12 @@ jobs:
           cp -r modules/js modules/python "dist/$NAME/examples/modules/"
           cp -r sdk/python "dist/$NAME/sdk/"
           find "dist/$NAME" -name __pycache__ -prune -exec rm -rf {} +
-          cp outside-click.patch "dist/$NAME/"
-          printf 'Custom unsigned build of Glossa 0.1.0; outside-click and Ctrl/Alt/Shift/Ctrl-or-Alt patch included. Default modifier: Alt.\n' > "dist/$NAME/CUSTOM-BUILD.txt"
+          cp outside-click.patch mouse-clipboard-fallback.patch "dist/$NAME/"
+          printf 'Custom unsigned build of Glossa 0.1.0; outside-click and Ctrl/Alt/Shift/Ctrl-or-Alt patch included. Default modifier: Alt. Optional mouse clipboard fallback (off by default).\n' > "dist/$NAME/CUSTOM-BUILD.txt"
       - name: Upload the portable package
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: glossa-0.1.0-outside-click-modifiers-windows-x64
-          path: dist/glossa-0.1.0-outside-click-modifiers-windows-x64/
+          name: glossa-0.1.0-mouse-clipboard-windows-x64
+          path: dist/glossa-0.1.0-mouse-clipboard-windows-x64/
           if-no-files-found: error
           retention-days: 7
