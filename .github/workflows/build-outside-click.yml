@@ -1,7 +1,7 @@
 # Custom Glossa 0.1.0 Windows portable build (outside-click feature).
 # Save this file at .github/workflows/build-outside-click.yml in your fork.
 # It checks out the original uploaded source revision and applies the patch.
-name: Glossa 0.1.0 - mouse clipboard fallback - Windows x64
+name: Glossa 0.1.0 - clipboard fix - Windows x64
 
 on:
   workflow_dispatch:
@@ -20,7 +20,7 @@ jobs:
       TARGET: x86_64-pc-windows-msvc
       RUSTFLAGS: -C target-feature=+crt-static
       CARGO_TERM_COLOR: always
-      NAME: glossa-0.1.0-mouse-clipboard-windows-x64
+      NAME: glossa-0.1.0-custom.4-windows-x64
     steps:
       - name: Checkout the exact original source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -1089,6 +1089,34 @@ jobs:
           git apply --check mouse-clipboard-fallback.patch
           git apply mouse-clipboard-fallback.patch
           git diff --check
+      - name: Harden Windows clipboard capture and restoration
+        run: |
+          git add crates/glossa-platform/src/clipboard.rs crates/glossa-platform/src/selection.rs
+          python - <<'GLOSSA_CLIPBOARD_FIX'
+          from pathlib import Path
+          def edit(file, old, new):
+              path = Path('crates/glossa-platform/src') / file
+              content = path.read_text(encoding='utf-8')
+              assert content.count(old) == 1, f'Unexpected source: {file}: {old[:80]}'
+              path.write_text(content.replace(old, new), encoding='utf-8', newline='\n')
+          edit("clipboard.rs", "if let Some(native) = &snapshot.native {\n            match win::restore(native) {\n                Ok(()) => return Ok(()),\n                Err(e) => tracing::debug!(\"native clipboard restore failed, falling back: {e}\"),\n            }\n        }", "if let Some(native) = &snapshot.native {\n            return win::restore(native, None).map(|_| ()).map_err(|e| platform_err(e));\n        }")
+          edit("clipboard.rs", "    /// The X11/Wayland PRIMARY selection:", "    /// A complete native snapshot or no permission to borrow the clipboard.\n    #[cfg(windows)]\n    pub(crate) fn strict_snapshot(&mut self) -> Option<(ClipboardSnapshot, u32)> {\n        let (native, seq) = win::snapshot_impl(true)?;\n        let text = native.iter().find(|(f, _)| *f == win::CF_UNICODETEXT)\n            .map(|(_, b)| win::utf16_bytes_to_string(b)).filter(|t| !t.is_empty());\n        Some((ClipboardSnapshot { text, image: None, native: Some(native) }, seq))\n    }\n\n    /// Check the sequence and owner under the same clipboard lock as the write.\n    #[cfg(windows)]\n    pub(crate) fn restore_if_unchanged(&mut self, snapshot: &ClipboardSnapshot, seq: u32, pid: u32) -> Result<bool> {\n        let native = snapshot.native.as_ref().ok_or_else(|| platform_err(\"no complete native snapshot\"))?;\n        win::restore(native, Some((seq, pid))).map_err(|e| platform_err(e))\n    }\n\n    /// The X11/Wayland PRIMARY selection:")
+          edit("clipboard.rs", "    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};", "    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};\n    use windows::Win32::UI::WindowsAndMessaging::{\n        CreateWindowExW, DestroyWindow, GetWindowThreadProcessId, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,\n    };\n    use windows::core::w;")
+          edit("clipboard.rs", "        CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, OpenClipboard, SetClipboardData,", "        CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats, GetClipboardData,\n        GetClipboardOwner, GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,")
+          edit("clipboard.rs", "    fn open() -> Option<Open> {", "    fn open(owner: Option<HWND>) -> Option<Open> {")
+          edit("clipboard.rs", "if unsafe { OpenClipboard(None) }.is_ok()", "if unsafe { OpenClipboard(owner) }.is_ok()")
+          edit("clipboard.rs", "        let _open = open()?;\n        let mut out = Vec::new();", "        snapshot_impl(false).map(|(formats, _)| formats)\n    }\n\n    pub(super) fn snapshot_impl(strict: bool) -> Option<(Vec<(u32, Vec<u8>)>, u32)> {\n        let _open = open(None)?;\n        let count = unsafe { CountClipboardFormats() };\n        let mut seen = 0;\n        let mut out = Vec::new();")
+          edit("clipboard.rs", "            if !copyable(format) {\n                continue;\n            }", "            seen += 1;\n            if !copyable(format) {\n                if strict { return None; }\n                continue;\n            }")
+          edit("clipboard.rs", "let Ok(handle) = GetClipboardData(format) else { continue };", "let Ok(handle) = GetClipboardData(format) else {\n                    if strict { return None; }\n                    continue;\n                };")
+          edit("clipboard.rs", "                if size == 0 || total + size > LIMIT {\n                    continue;\n                }", "                if size == 0 || total + size > LIMIT {\n                    if strict { return None; }\n                    continue;\n                }")
+          edit("clipboard.rs", "                if ptr.is_null() {\n                    continue;\n                }", "                if ptr.is_null() {\n                    if strict { return None; }\n                    continue;\n                }")
+          edit("clipboard.rs", "        Some(out)\n    }\n\n    pub fn restore(formats: &[(u32, Vec<u8>)]) -> Result<(), String> {\n        let _open = open().ok_or(\"the clipboard is busy\")?;\n        // SAFETY: the clipboard is open on this thread.\n        unsafe { EmptyClipboard() }.map_err(|e| e.to_string())?;\n        for (format, bytes) in formats {\n            // SAFETY: the allocation is sized for `bytes`, written while\n            // locked, and either handed to the clipboard (which then owns it)\n            // or freed here.\n            unsafe {\n                let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1)) else { continue };\n                let ptr = GlobalLock(mem);\n                if ptr.is_null() {\n                    let _ = GlobalFree(Some(mem));\n                    continue;\n                }\n                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());\n                let _ = GlobalUnlock(mem);\n                if SetClipboardData(*format, Some(HANDLE(mem.0))).is_err() {\n                    let _ = GlobalFree(Some(mem));\n                }\n            }\n        }\n        Ok(())\n    }\n\n", "        if strict && seen != count { return None; }\n        Some((out, unsafe { GetClipboardSequenceNumber() }))\n    }\n\n    // A real, non-activating owner window is required by EmptyClipboard/SetClipboardData.\n    struct Owner(HWND);\n    impl Drop for Owner {\n        fn drop(&mut self) { let _ = unsafe { DestroyWindow(self.0) }; }\n    }\n\n    struct Pending(HGLOBAL);\n    impl Drop for Pending {\n        fn drop(&mut self) {\n            if !self.0.0.is_null() { let _ = unsafe { GlobalFree(Some(self.0)) }; }\n        }\n    }\n\n    fn same_clipboard(expected: (u32, u32), actual: (u32, u32)) -> bool {\n        expected == actual && expected.1 != 0\n    }\n\n    pub fn restore(formats: &[(u32, Vec<u8>)], expected: Option<(u32, u32)>) -> Result<bool, String> {\n        let owner = Owner(unsafe {\n            CreateWindowExW(WINDOW_EX_STYLE(0), w!(\"STATIC\"), w!(\"\"),\n                WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None)\n        }.map_err(|e| e.to_string())?);\n        // Allocate every format before touching the current clipboard.\n        let mut pending = Vec::with_capacity(formats.len());\n        for (format, bytes) in formats {\n            let mem = Pending(unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1)) }\n                .map_err(|e| e.to_string())?);\n            let ptr = unsafe { GlobalLock(mem.0) };\n            if ptr.is_null() { return Err(\"cannot lock clipboard allocation\".into()); }\n            unsafe {\n                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());\n                let _ = GlobalUnlock(mem.0);\n            }\n            pending.push((*format, mem));\n        }\n        let _open = open(Some(owner.0)).ok_or(\"the clipboard is busy\")?;\n        if let Some(expected) = expected {\n            let mut pid = 0;\n            if let Ok(hwnd) = unsafe { GetClipboardOwner() } {\n                unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)); }\n            }\n            if !same_clipboard(expected, (unsafe { GetClipboardSequenceNumber() }, pid)) {\n                return Ok(false);\n            }\n        }\n        unsafe { EmptyClipboard() }.map_err(|e| e.to_string())?;\n        let mut errors = Vec::new();\n        // Prefer Unicode text first, so even a partial write retains the common format.\n        pending.sort_by_key(|(format, _)| *format != CF_UNICODETEXT);\n        for (format, mem) in &mut pending {\n            match unsafe { SetClipboardData(*format, Some(HANDLE(mem.0.0))) } {\n                Ok(_) => mem.0 = HGLOBAL::default(), // ownership transferred\n                Err(e) => errors.push(format!(\"{format}: {e}\")),\n            }\n        }\n        if errors.is_empty() { Ok(true) } else { Err(format!(\"clipboard formats not restored: {}\", errors.join(\", \"))) }\n    }\n\n")
+          edit("clipboard.rs", "        #[test]\n        fn gdi_formats_are_skipped()", "        #[test]\n        fn clipboard_guard_rejects_new_copy_or_owner() {\n            assert!(same_clipboard((15, 42), (15, 42)));\n            assert!(!same_clipboard((15, 42), (16, 42)));\n            assert!(!same_clipboard((15, 42), (15, 43)));\n            assert!(!same_clipboard((15, 0), (15, 0)));\n        }\n\n        #[test]\n        fn gdi_formats_are_skipped()")
+          edit("selection.rs", "#[cfg(any(windows, target_os = \"macos\"))]\nfn copy_via_clipboard(opts: &CaptureOptions) -> Result<Option<String>> {", "#[cfg(windows)]\nfn copy_via_clipboard(opts: &CaptureOptions) -> Result<Option<String>> {\n    use windows::Win32::System::DataExchange::GetClipboardOwner;\n    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};\n    static COPY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());\n    let Ok(_lock) = COPY_LOCK.try_lock() else { return Ok(None); };\n    let target = unsafe { GetForegroundWindow() };\n    let mut pid = 0;\n    unsafe { GetWindowThreadProcessId(target, Some(&mut pid)); }\n    if pid == 0 { return Ok(None); }\n    let mut cb = Clipboard::new()?;\n    let Some((snapshot, before)) = cb.strict_snapshot() else {\n        tracing::debug!(\"clipboard fallback skipped: existing formats cannot be safely preserved\");\n        return Ok(None);\n    };\n    if unsafe { GetForegroundWindow() } != target || Clipboard::sequence_number() != Some(before) {\n        return Ok(None);\n    }\n    input::release_modifiers()?;\n    if unsafe { GetForegroundWindow() } != target || Clipboard::sequence_number() != Some(before) {\n        return Ok(None);\n    }\n    input::send_copy(opts.copy_action)?;\n    let deadline = Instant::now() + Duration::from_millis(opts.wait_ms);\n    if !wait_until(deadline, || Clipboard::sequence_number() != Some(before)) {\n        return Ok(None);\n    }\n    let owner_pid = || {\n        let mut owner_pid = 0;\n        if let Ok(hwnd) = unsafe { GetClipboardOwner() } {\n            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner_pid)); }\n        }\n        owner_pid\n    };\n    let grace = deadline.max(Instant::now() + Duration::from_millis(100));\n    let mut text = None;\n    let mut copied_seq = None;\n    wait_until(grace, || {\n        if owner_pid() != pid || unsafe { GetForegroundWindow() } != target {\n            return true;\n        }\n        let seq = Clipboard::sequence_number();\n        let candidate = cb.get_text();\n        if seq == Clipboard::sequence_number() && owner_pid() == pid {\n            if candidate.is_some() {\n                text = candidate;\n                copied_seq = seq;\n                return true;\n            }\n        }\n        false\n    });\n    let Some(seq) = copied_seq else {\n        tracing::debug!(\"clipboard fallback did not obtain stable text from target\");\n        // No reliable ownership: do not overwrite a potentially newer user copy.\n        return Ok(None);\n    };\n    if opts.restore_clipboard {\n        match cb.restore_if_unchanged(&snapshot, seq, pid) {\n            Ok(true) => {}\n            Ok(false) => {\n                tracing::debug!(\"clipboard changed again; newer content left intact\");\n                return Ok(None);\n            }\n            Err(e) => tracing::warn!(\"could not fully restore the clipboard: {e}\"),\n        }\n    }\n    Ok(text)\n}\n\n/// macOS uses the existing copy/restore strategy.\n#[cfg(target_os = \"macos\")]\nfn copy_via_clipboard(opts: &CaptureOptions) -> Result<Option<String>> {")
+          GLOSSA_CLIPBOARD_FIX
+          git diff --check
+          git diff -- crates/glossa-platform/src/clipboard.rs crates/glossa-platform/src/selection.rs > clipboard-fix.patch
+          test -s clipboard-fix.patch
       - name: Install the pinned Rust compiler
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
@@ -1102,6 +1130,8 @@ jobs:
         run: cargo test --release --locked --target "$TARGET" -p glossa-core mouse_modifier
       - name: Test mouse clipboard fallback configuration
         run: cargo test --release --locked --target "$TARGET" -p glossa-core mouse_clipboard_fallback_is_opt_in_and_round_trips
+      - name: Test clipboard ownership guard
+        run: cargo test --release --locked --target "$TARGET" -p glossa-platform --lib clipboard_guard_rejects_new_copy_or_owner
       - name: Build Windows x64
         run: cargo build --release --locked --target "$TARGET" -p glossa-ui-egui -p glossa-cli
       - name: Test outside-click window matching
@@ -1117,12 +1147,12 @@ jobs:
           cp -r modules/js modules/python "dist/$NAME/examples/modules/"
           cp -r sdk/python "dist/$NAME/sdk/"
           find "dist/$NAME" -name __pycache__ -prune -exec rm -rf {} +
-          cp outside-click.patch mouse-clipboard-fallback.patch "dist/$NAME/"
-          printf 'Custom unsigned build of Glossa 0.1.0; outside-click and Ctrl/Alt/Shift/Ctrl-or-Alt patch included. Default modifier: Alt. Optional mouse clipboard fallback (off by default).\n' > "dist/$NAME/CUSTOM-BUILD.txt"
+          cp outside-click.patch mouse-clipboard-fallback.patch clipboard-fix.patch "dist/$NAME/"
+          printf 'Custom unsigned build of Glossa 0.1.0; outside-click and Ctrl/Alt/Shift/Ctrl-or-Alt patch included. Default modifier: Alt. Optional mouse clipboard fallback (off by default); custom.4 safer clipboard restore.\n' > "dist/$NAME/CUSTOM-BUILD.txt"
       - name: Upload the portable package
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: glossa-0.1.0-mouse-clipboard-windows-x64
-          path: dist/glossa-0.1.0-mouse-clipboard-windows-x64/
+          name: glossa-0.1.0-custom.4-windows-x64
+          path: dist/glossa-0.1.0-custom.4-windows-x64/
           if-no-files-found: error
           retention-days: 7
