@@ -1,7 +1,7 @@
 # Custom Glossa 0.1.0 Windows portable build (outside-click feature).
 # Save this file at .github/workflows/build-outside-click.yml in your fork.
 # It checks out the original uploaded source revision and applies the patch.
-name: Glossa 0.1.0 - clipboard fix - Windows x64
+name: Glossa 0.1.0 - instant popup hide - Windows x64
 
 on:
   workflow_dispatch:
@@ -24,7 +24,7 @@ jobs:
       TARGET: x86_64-pc-windows-msvc
       RUSTFLAGS: -C target-feature=+crt-static
       CARGO_TERM_COLOR: always
-      NAME: glossa-0.1.0-custom.4-windows-x64
+      NAME: glossa-0.1.0-custom.5-windows-x64
     steps:
       - name: Checkout the exact original source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -1121,6 +1121,27 @@ jobs:
           git diff --check
           git diff -- crates/glossa-platform/src/clipboard.rs crates/glossa-platform/src/selection.rs > clipboard-fix.patch
           test -s clipboard-fix.patch
+      - name: Hide mouse popup immediately on Windows
+        run: |
+          git add crates/glossa-platform/src/window.rs crates/glossa-platform/src/window/win.rs crates/glossa-ui-egui/src/app.rs crates/glossa-ui-egui/src/popup.rs crates/glossa-ui-egui/src/main.rs
+          python - <<'GLOSSA_POPUP_FIX'
+          from pathlib import Path
+          def edit(file, old, new):
+              path = Path(file)
+              content = path.read_text(encoding='utf-8')
+              assert content.count(old) == 1, f'Unexpected source: {file}: {old[:80]}'
+              path.write_text(content.replace(old, new), encoding='utf-8', newline='\n')
+          edit("crates/glossa-platform/src/window.rs", "/// A maximise button the system tracks for a title bar Glossa draws itself", "/// Immediately hide an owned popup on the GUI thread; egui still owns its lifetime.\n#[cfg(windows)]\npub fn hide_own_popup(title: &str) -> Option<isize> {\n    win::hide_own_popup(title)\n}\n\n/// A maximise button the system tracks for a title bar Glossa draws itself")
+          edit("crates/glossa-platform/src/window/win.rs", "pub fn keep_from_activating(hwnd: isize) -> bool {", "pub fn hide_own_popup(title: &str) -> Option<isize> {\n    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};\n    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};\n    let handle = own_window_by_title(title)?;\n    let hwnd = HWND(handle as *mut core::ffi::c_void);\n    let disabled = BOOL(1);\n    // The title lookup is restricted to our own process, on the window's GUI thread.\n    // Disabling compositor transitions is best-effort; always hide the window.\n    unsafe {\n        let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED,\n            (&disabled as *const BOOL).cast(), std::mem::size_of::<BOOL>() as u32);\n        let _ = ShowWindow(hwnd, SW_HIDE);\n    }\n    Some(handle)\n}\n\npub fn keep_from_activating(hwnd: isize) -> bool {")
+          edit("crates/glossa-ui-egui/src/app.rs", "    pub last_mouse_outside_press: Option<Instant>,", "    pub last_mouse_outside_press: Option<Instant>,\n    // If a fresh translation arrives before egui disposes of a hidden viewport,\n    // its native window may be reused and must be shown again.\n    #[cfg(windows)]\n    pub hidden_mouse_popup: Option<isize>,")
+          edit("crates/glossa-ui-egui/src/app.rs", "            last_mouse_outside_press: None,", "            last_mouse_outside_press: None,\n            #[cfg(windows)]\n            hidden_mouse_popup: None,")
+          edit("crates/glossa-ui-egui/src/popup.rs", "pub fn dismiss_mouse(app: &mut GlossaApp) {\n    if app.popup.as_ref().is_some_and(|p| p.from_mouse) {\n        app.popup = None;\n        crate::dropdown::close(&app.ctx, target_menu_id());\n        app.last_mouse_text = None;\n        app.ctx.request_repaint();\n    }\n}", "pub fn dismiss_mouse(app: &mut GlossaApp) {\n    if app.popup.as_ref().is_some_and(|p| p.from_mouse) {\n        #[cfg(windows)]\n        {\n            app.hidden_mouse_popup = glossa_platform::window::hide_own_popup(POPUP_TITLE);\n        }\n        app.popup = None;\n        crate::dropdown::close(&app.ctx, target_menu_id());\n        app.last_mouse_text = None;\n        app.ctx.request_repaint_of(egui::ViewportId::ROOT);\n    }\n}")
+          edit("crates/glossa-ui-egui/src/popup.rs", "    app.float_child(POPUP_TITLE);\n    if close {", "    app.float_child(POPUP_TITLE);\n    #[cfg(windows)]\n    if let Some(hidden) = app.hidden_mouse_popup.take() {\n        // A new popup in the same frame can reuse the native viewport. Restore\n        // only that exact owned window, without stealing focus from the click.\n        if !close && glossa_platform::window::own_window_by_title(POPUP_TITLE) == Some(hidden) {\n            glossa_platform::window::show_without_activating(hidden);\n        }\n    }\n    if close {")
+          edit("crates/glossa-ui-egui/src/main.rs", "        if let Some(ctx) = self.ctx.lock().as_ref() {\n            ctx.request_repaint();\n        }\n        self.idle.wake();", "        if let Some(ctx) = self.ctx.lock().as_ref() {\n            ctx.request_repaint_of(egui::ViewportId::ROOT);\n            if ctx.viewport_id() != egui::ViewportId::ROOT {\n                ctx.request_repaint();\n            }\n        }\n        self.idle.wake();")
+          GLOSSA_POPUP_FIX
+          git diff --check
+          git diff -- crates/glossa-platform/src/window.rs crates/glossa-platform/src/window/win.rs crates/glossa-ui-egui/src/app.rs crates/glossa-ui-egui/src/popup.rs crates/glossa-ui-egui/src/main.rs > popup-hide-fix.patch
+          test -s popup-hide-fix.patch
       - name: Install the pinned Rust compiler
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
@@ -1151,12 +1172,12 @@ jobs:
           cp -r modules/js modules/python "dist/$NAME/examples/modules/"
           cp -r sdk/python "dist/$NAME/sdk/"
           find "dist/$NAME" -name __pycache__ -prune -exec rm -rf {} +
-          cp outside-click.patch mouse-clipboard-fallback.patch clipboard-fix.patch "dist/$NAME/"
-          printf 'Custom unsigned build of Glossa 0.1.0; outside-click and Ctrl/Alt/Shift/Ctrl-or-Alt patch included. Default modifier: Alt. Optional mouse clipboard fallback (off by default); custom.4 safer clipboard restore.\n' > "dist/$NAME/CUSTOM-BUILD.txt"
+          cp outside-click.patch mouse-clipboard-fallback.patch clipboard-fix.patch popup-hide-fix.patch "dist/$NAME/"
+          printf 'Custom unsigned build of Glossa 0.1.0; outside-click and Ctrl/Alt/Shift/Ctrl-or-Alt patch included. Default modifier: Alt. Optional mouse clipboard fallback (off by default); custom.4 safer clipboard restore; custom.5 immediate native popup hiding.\n' > "dist/$NAME/CUSTOM-BUILD.txt"
       - name: Upload the portable package
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: glossa-0.1.0-custom.4-windows-x64
-          path: dist/glossa-0.1.0-custom.4-windows-x64/
+          name: glossa-0.1.0-custom.5-windows-x64
+          path: dist/glossa-0.1.0-custom.5-windows-x64/
           if-no-files-found: error
           retention-days: 7
