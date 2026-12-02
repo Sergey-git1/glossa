@@ -1,7 +1,7 @@
 # Custom Glossa 0.1.0 Windows portable build (outside-click feature).
 # Save this file at .github/workflows/build-outside-click.yml in your fork.
 # It checks out the original uploaded source revision and applies the patch.
-name: Glossa 0.1.0 - instant popup hide - Windows x64
+name: Glossa 0.1.0 - clipboard compatibility - Windows x64
 
 on:
   workflow_dispatch:
@@ -24,7 +24,7 @@ jobs:
       TARGET: x86_64-pc-windows-msvc
       RUSTFLAGS: -C target-feature=+crt-static
       CARGO_TERM_COLOR: always
-      NAME: glossa-0.1.0-custom.5-windows-x64
+      NAME: glossa-0.1.0-custom.6-windows-x64
     steps:
       - name: Checkout the exact original source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -1142,6 +1142,32 @@ jobs:
           git diff --check
           git diff -- crates/glossa-platform/src/window.rs crates/glossa-platform/src/window/win.rs crates/glossa-ui-egui/src/app.rs crates/glossa-ui-egui/src/popup.rs crates/glossa-ui-egui/src/main.rs > popup-hide-fix.patch
           test -s popup-hide-fix.patch
+      - name: Improve clipboard format handling and simplify popup
+        run: |
+          git add crates/glossa-platform/src/clipboard.rs crates/glossa-ui-egui/src/popup.rs
+          python - <<'GLOSSA_CUSTOM6_FIX'
+          from pathlib import Path
+          def edit(file, old, new, count=1):
+              path = Path(file)
+              content = path.read_text(encoding='utf-8')
+              assert content.count(old) == count, f'Unexpected source: {file}: {old[:80]}'
+              path.write_text(content.replace(old, new), encoding='utf-8', newline='\n')
+          edit("crates/glossa-platform/src/clipboard.rs", "    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};", "    use windows::Win32::Foundation::{GetLastError, SetLastError, GlobalFree, HANDLE, HGLOBAL, HWND, WIN32_ERROR};")
+          edit("crates/glossa-platform/src/clipboard.rs", "    pub(super) fn snapshot_impl(strict: bool) -> Option<(Vec<(u32, Vec<u8>)>, u32)> {\n        let _open = open(None)?;\n        let count = unsafe { CountClipboardFormats() };\n        let mut seen = 0;\n        let mut out = Vec::new();\n        let mut total = 0usize;\n        let mut format = 0u32;\n        loop {\n            // SAFETY: the clipboard is open on this thread.\n            format = unsafe { EnumClipboardFormats(format) };\n            if format == 0 {\n                break;\n            }\n            seen += 1;\n            if !copyable(format) {\n                if strict { return None; }\n                continue;\n            }", "    // Windows synthesizes CF_BITMAP and CF_PALETTE from a saved DIB/DIBV5.\n    // Do not discard other GDI/private formats; those can hold independent data.\n    fn regenerated_bitmap(format: u32, saved: &[(u32, Vec<u8>)], formats: &[u32]) -> bool {\n        let has_dib = saved.iter().any(|(f, _)| matches!(*f, 8 | 17));\n        if !has_dib { return false; }\n        match format {\n            2 => true,\n            // A standalone palette may contain independent data. Only treat a\n            // palette following a bitmap representation as synthesized.\n            9 => formats.iter().take_while(|&&f| f != 9).any(|&f| matches!(f, 2 | 8 | 17)),\n            _ => false,\n        }\n    }\n\n    pub(super) fn snapshot_impl(strict: bool) -> Option<(Vec<(u32, Vec<u8>)>, u32)> {\n        let Some(_open) = open(None) else {\n            tracing::debug!(\"clipboard snapshot rejected: clipboard busy\");\n            return None;\n        };\n        // Enumerate before reading: GetClipboardData may materialize synthesized\n        // formats. CountClipboardFormats is diagnostic, not a proof of loss.\n        let count = unsafe { CountClipboardFormats() };\n        let mut formats = Vec::new();\n        let mut format = 0u32;\n        loop {\n            unsafe { SetLastError(WIN32_ERROR(0)); }\n            format = unsafe { EnumClipboardFormats(format) };\n            if format == 0 {\n                let error = unsafe { GetLastError() };\n                if error.0 != 0 {\n                    tracing::debug!(?error, \"clipboard snapshot rejected: enumeration failed\");\n                    if strict { return None; }\n                }\n                break;\n            }\n            if formats.contains(&format) {\n                tracing::debug!(format, \"clipboard snapshot rejected: duplicate enumeration\");\n                return None;\n            }\n            formats.push(format);\n        }\n        let mut out = Vec::new();\n        let mut total = 0usize;\n        let mut unsupported = Vec::new();\n        for &format in &formats {\n            if !copyable(format) {\n                if strict { unsupported.push(format); }\n                continue;\n            }")
+          edit("crates/glossa-platform/src/clipboard.rs", "                    if strict { return None; }\n                    continue;\n                };\n                let mem = HGLOBAL(handle.0);", "                    if strict {\n                        tracing::debug!(format, \"clipboard snapshot rejected: GetClipboardData failed\");\n                        return None;\n                    }\n                    continue;\n                };\n                let mem = HGLOBAL(handle.0);")
+          edit("crates/glossa-platform/src/clipboard.rs", "                if size == 0 || total + size > LIMIT {\n                    if strict { return None; }\n                    continue;\n                }", "                if size == 0 || total + size > LIMIT {\n                    if strict {\n                        tracing::debug!(format, size, total, \"clipboard snapshot rejected: empty handle or size limit\");\n                        return None;\n                    }\n                    continue;\n                }")
+          edit("crates/glossa-platform/src/clipboard.rs", "                if ptr.is_null() {\n                    if strict { return None; }\n                    continue;\n                }", "                if ptr.is_null() {\n                    if strict {\n                        tracing::debug!(format, \"clipboard snapshot rejected: GlobalLock failed\");\n                        return None;\n                    }\n                    continue;\n                }")
+          edit("crates/glossa-platform/src/clipboard.rs", "        if strict && seen != count { return None; }\n        Some((out, unsafe { GetClipboardSequenceNumber() }))", "        if strict {\n            for format in unsupported {\n                if !regenerated_bitmap(format, &out, &formats) {\n                    tracing::debug!(format, ?formats, \"clipboard snapshot rejected: unsupported independent format\");\n                    return None;\n                }\n                tracing::debug!(format, \"clipboard snapshot: Windows can regenerate bitmap format\");\n            }\n            // An empty enumeration is valid, including after clearing the clipboard.\n            if count != 0 && formats.is_empty() {\n                tracing::debug!(count, \"clipboard snapshot rejected: nonempty clipboard enumerated no formats\");\n                return None;\n            }\n            tracing::debug!(count, ?formats, saved = out.len(), \"clipboard snapshot complete\");\n        }\n        Some((out, unsafe { GetClipboardSequenceNumber() }))")
+          edit("crates/glossa-platform/src/clipboard.rs", "        #[test]\n        fn clipboard_guard_rejects_new_copy_or_owner() {", "        #[test]\n        fn clipboard_bitmap_regeneration_requires_saved_dib() {\n            assert!(!regenerated_bitmap(2, &[], &[]));\n            let dib = vec![(8, vec![1u8])];\n            assert!(regenerated_bitmap(2, &dib, &[2, 8]));\n            assert!(regenerated_bitmap(9, &dib, &[8, 9]));\n            assert!(!regenerated_bitmap(9, &dib, &[9, 8]));\n            assert!(!regenerated_bitmap(3, &dib, &[3, 8]));\n            assert!(!regenerated_bitmap(0x250, &dib, &[8, 0x250]));\n            let dibv5 = vec![(17, vec![1u8])];\n            assert!(regenerated_bitmap(2, &dibv5, &[17, 2]));\n        }\n\n        #[test]\n        fn clipboard_guard_rejects_new_copy_or_owner() {")
+          edit("crates/glossa-ui-egui/src/popup.rs", "            let n_actions = 1 + [cfg.icons.replace, cfg.icons.copy, cfg.icons.listen, cfg.icons.dictionary]", "            let n_actions = [cfg.icons.replace, cfg.icons.copy, cfg.icons.listen, cfg.icons.dictionary]")
+          edit("crates/glossa-ui-egui/src/popup.rs", "            let title_rect =\n                egui::Rect::from_min_max(row.left_top(), egui::pos2(actions_rect.left() - 6.0, row.bottom()));", "            let title_right = if n_actions == 0 { controls_rect.left() } else { actions_rect.left() };\n            let title_rect =\n                egui::Rect::from_min_max(row.left_top(), egui::pos2(title_right - 6.0, row.bottom()));")
+          edit("crates/glossa-ui-egui/src/popup.rs", "                let star = if st.favorite { Icon::StarFilled } else { Icon::Star };\n                let tip = if st.favorite { app.t(\"msg.remove_favorite\") } else { app.t(\"msg.add_favorite\") };\n                if icons::sized_button(ui, &look, star, &tip, size, has && !st.from_ocr).clicked() {\n                    st.favorite = !st.favorite;\n                    if let Some(entry) = app.engine.history().into_iter().find(|h| h.source == st.source.trim()) {\n                        app.engine.set_favorite(entry.id, st.favorite);\n                    }\n                }\n", "")
+          edit("crates/glossa-ui-egui/src/popup.rs", "    pub favorite: bool,\n", "")
+          edit("crates/glossa-ui-egui/src/popup.rs", "        favorite: false,\n", "", count=2)
+          GLOSSA_CUSTOM6_FIX
+          git diff --check
+          git diff -- crates/glossa-platform/src/clipboard.rs crates/glossa-ui-egui/src/popup.rs > custom6-fix.patch
+          test -s custom6-fix.patch
       - name: Install the pinned Rust compiler
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
@@ -1157,6 +1183,8 @@ jobs:
         run: cargo test --release --locked --target "$TARGET" -p glossa-core mouse_clipboard_fallback_is_opt_in_and_round_trips
       - name: Test clipboard ownership guard
         run: cargo test --release --locked --target "$TARGET" -p glossa-platform --lib clipboard_guard_rejects_new_copy_or_owner
+      - name: Test clipboard bitmap format handling
+        run: cargo test --release --locked --target "$TARGET" -p glossa-platform --lib clipboard_bitmap_regeneration_requires_saved_dib
       - name: Build Windows x64
         run: cargo build --release --locked --target "$TARGET" -p glossa-ui-egui -p glossa-cli
       - name: Test outside-click window matching
@@ -1172,12 +1200,12 @@ jobs:
           cp -r modules/js modules/python "dist/$NAME/examples/modules/"
           cp -r sdk/python "dist/$NAME/sdk/"
           find "dist/$NAME" -name __pycache__ -prune -exec rm -rf {} +
-          cp outside-click.patch mouse-clipboard-fallback.patch clipboard-fix.patch popup-hide-fix.patch "dist/$NAME/"
-          printf 'Custom unsigned build of Glossa 0.1.0; outside-click and Ctrl/Alt/Shift/Ctrl-or-Alt patch included. Default modifier: Alt. Optional mouse clipboard fallback (off by default); custom.4 safer clipboard restore; custom.5 immediate native popup hiding.\n' > "dist/$NAME/CUSTOM-BUILD.txt"
+          cp outside-click.patch mouse-clipboard-fallback.patch clipboard-fix.patch popup-hide-fix.patch custom6-fix.patch "dist/$NAME/"
+          printf 'Custom unsigned build of Glossa 0.1.0; outside-click and Ctrl/Alt/Shift/Ctrl-or-Alt patch included. Default modifier: Alt. Optional mouse clipboard fallback (off by default); custom.4 safer clipboard restore; custom.5 immediate native popup hiding; custom.6 clipboard format compatibility and simpler popup.\n' > "dist/$NAME/CUSTOM-BUILD.txt"
       - name: Upload the portable package
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: glossa-0.1.0-custom.5-windows-x64
-          path: dist/glossa-0.1.0-custom.5-windows-x64/
+          name: glossa-0.1.0-custom.6-windows-x64
+          path: dist/glossa-0.1.0-custom.6-windows-x64/
           if-no-files-found: error
           retention-days: 7
