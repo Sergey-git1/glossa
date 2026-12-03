@@ -1,7 +1,7 @@
 # Custom Glossa 0.1.0 Windows portable build (outside-click feature).
 # Save this file at .github/workflows/build-outside-click.yml in your fork.
 # It checks out the original uploaded source revision and applies the patch.
-name: Glossa 0.1.0 - clipboard compatibility - Windows x64
+name: Glossa 0.1.0 - direct Scintilla selection - Windows x64
 
 on:
   workflow_dispatch:
@@ -24,7 +24,7 @@ jobs:
       TARGET: x86_64-pc-windows-msvc
       RUSTFLAGS: -C target-feature=+crt-static
       CARGO_TERM_COLOR: always
-      NAME: glossa-0.1.0-custom.6-windows-x64
+      NAME: glossa-0.1.0-custom.7-windows-x64
     steps:
       - name: Checkout the exact original source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -1168,6 +1168,24 @@ jobs:
           git diff --check
           git diff -- crates/glossa-platform/src/clipboard.rs crates/glossa-ui-egui/src/popup.rs > custom6-fix.patch
           test -s custom6-fix.patch
+      - name: Improve selection capture and transient clipboard handling
+        run: |
+          git add crates/glossa-platform/src/clipboard.rs crates/glossa-platform/src/selection.rs
+          python - <<'GLOSSA_CUSTOM7_FIX'
+          from pathlib import Path
+          def edit(file, old, new):
+              path = Path('crates/glossa-platform/src') / file
+              content = path.read_text(encoding='utf-8')
+              assert content.count(old) == 1, f'Unexpected source: {file}: {old[:80]}'
+              path.write_text(content.replace(old, new), encoding='utf-8', newline='\n')
+          edit("selection.rs", "        if opts.copy_action == CopyAction::AccessibilityOnly {\n            return Ok(None);\n        }\n        let win = crate::window::foreground_window().unwrap_or_default();", "        if let Some(text) = scintilla_selection() {\n            tracing::debug!(chars = text.chars().count(), \"selection via Scintilla (clipboard untouched)\");\n            return Ok(Some(text));\n        }\n        if opts.copy_action == CopyAction::AccessibilityOnly {\n            return Ok(None);\n        }\n        let win = crate::window::foreground_window().unwrap_or_default();")
+          edit("selection.rs", "#[cfg(windows)]\nfn copy_via_clipboard(opts: &CaptureOptions) -> Result<Option<String>> {", "// Read only the focused Notepad++ selection, with scalar Scintilla messages.\n// No remote memory, pointer marshalling, injection or elevated privileges.\n#[cfg(windows)]\nfn scintilla_selection() -> Option<String> {\n    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};\n    use windows::Win32::UI::WindowsAndMessaging::{\n        GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,\n        SendMessageTimeoutW, GUITHREADINFO, SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT,\n    };\n    const SCI_GETLENGTH: u32 = 2006;\n    const SCI_GETCHARAT: u32 = 2007;\n    const SCI_GETCODEPAGE: u32 = 2137;\n    const SCI_GETSELECTIONSTART: u32 = 2143;\n    const SCI_GETSELECTIONEND: u32 = 2145;\n    const SCI_GETSELECTIONMODE: u32 = 2423;\n    const SCI_GETSELECTIONS: u32 = 2570;\n    const MAX_BYTES: usize = 8192;\n\n    let win = crate::window::foreground_window()?;\n    if !win.process_name.eq_ignore_ascii_case(\"notepad++.exe\")\n        || !win.focus_class.eq_ignore_ascii_case(\"Scintilla\") || win.pid == 0 {\n        return None;\n    }\n    let foreground = unsafe { GetForegroundWindow() };\n    let mut pid = 0;\n    let thread = unsafe { GetWindowThreadProcessId(foreground, Some(&mut pid)) };\n    if thread == 0 || pid != win.pid { return None; }\n    let focused = || -> Option<HWND> {\n        if unsafe { GetForegroundWindow() } != foreground { return None; }\n        let mut info = GUITHREADINFO {\n            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,\n            ..Default::default()\n        };\n        unsafe { GetGUIThreadInfo(thread, &mut info) }.ok()?;\n        let hwnd = info.hwndFocus;\n        let mut owner = 0;\n        if unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) } != thread || owner != pid {\n            return None;\n        }\n        let mut class = [0u16; 64];\n        let n = unsafe { GetClassNameW(hwnd, &mut class) };\n        if n <= 0 || !String::from_utf16_lossy(&class[..n as usize]).eq_ignore_ascii_case(\"Scintilla\") {\n            return None;\n        }\n        Some(hwnd)\n    };\n    let hwnd = focused()?;\n    let deadline = Instant::now() + Duration::from_millis(300);\n    let send = |msg: u32, arg: usize| -> Option<usize> {\n        let remaining = deadline.checked_duration_since(Instant::now())?;\n        let timeout = remaining.as_millis().clamp(1, 50) as u32;\n        let mut result = 0usize;\n        let ok = unsafe {\n            SendMessageTimeoutW(hwnd, msg, WPARAM(arg), LPARAM(0),\n                SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT, timeout, Some(&mut result))\n        };\n        (ok.0 != 0).then_some(result)\n    };\n    let range = || -> Option<(usize, usize, usize)> {\n        if send(SCI_GETSELECTIONMODE, 0)? != 0 || send(SCI_GETSELECTIONS, 0)? != 1 {\n            return None;\n        }\n        let start = send(SCI_GETSELECTIONSTART, 0)?;\n        let end = send(SCI_GETSELECTIONEND, 0)?;\n        let length = send(SCI_GETLENGTH, 0)?;\n        let codepage = send(SCI_GETCODEPAGE, 0)?;\n        if end > length || end.checked_sub(start)? == 0 || end - start > MAX_BYTES {\n            return None;\n        }\n        Some((start, end, codepage))\n    };\n    let initial = range()?;\n    let (start, end, codepage) = initial;\n    let mut bytes = Vec::with_capacity(end - start);\n    for pos in start..end {\n        bytes.push(send(SCI_GETCHARAT, pos)? as u8);\n    }\n    // A changed focus or selection invalidates the result. Verify the bytes\n    // again to reject concurrent edits to the document.\n    if focused()? != hwnd || range()? != initial { return None; }\n    for (pos, byte) in (start..end).zip(bytes.iter()) {\n        if send(SCI_GETCHARAT, pos)? as u8 != *byte { return None; }\n    }\n    if focused()? != hwnd || range()? != initial { return None; }\n    decode_scintilla_selection(bytes, codepage)\n}\n\n#[cfg(windows)]\nfn decode_scintilla_selection(bytes: Vec<u8>, codepage: usize) -> Option<String> {\n    if codepage != 65001 && !bytes.is_ascii() { return None; }\n    if bytes.contains(&0) { return None; }\n    String::from_utf8(bytes).ok().filter(|s| !s.is_empty())\n}\n\n#[cfg(all(test, windows))]\n#[test]\nfn scintilla_selection_encoding_is_safe() {\n    assert_eq!(decode_scintilla_selection(\"Привет\".as_bytes().to_vec(), 65001).as_deref(), Some(\"Привет\"));\n    assert_eq!(decode_scintilla_selection(b\"ASCII\".to_vec(), 0).as_deref(), Some(\"ASCII\"));\n    assert!(decode_scintilla_selection(vec![0xff], 65001).is_none());\n    assert!(decode_scintilla_selection(vec![0xff], 0).is_none());\n    assert!(decode_scintilla_selection(vec![0], 65001).is_none());\n    assert!(decode_scintilla_selection(vec![], 65001).is_none());\n}\n\n#[cfg(windows)]\nfn copy_via_clipboard(opts: &CaptureOptions) -> Result<Option<String>> {")
+          edit("selection.rs", "    let Some((snapshot, before)) = cb.strict_snapshot() else {\n        tracing::debug!(\"clipboard fallback skipped: existing formats cannot be safely preserved\");\n        return Ok(None);\n    };", "    // Close the clipboard between attempts to let delayed owners render.\n    // Never copy without a complete snapshot.\n    let mut captured = cb.strict_snapshot();\n    let mut prior = Clipboard::sequence_number();\n    for delay_ms in [20, 50, 100] {\n        if captured.is_some() { break; }\n        std::thread::sleep(Duration::from_millis(delay_ms));\n        if unsafe { GetForegroundWindow() } != target || Clipboard::sequence_number() != prior {\n            tracing::debug!(\"clipboard snapshot retry cancelled: foreground or clipboard changed\");\n            return Ok(None);\n        }\n        tracing::debug!(delay_ms, \"retrying clipboard snapshot\");\n        captured = cb.strict_snapshot();\n        prior = Clipboard::sequence_number();\n    }\n    let Some((snapshot, before)) = captured else {\n        tracing::debug!(\"clipboard fallback skipped: existing formats cannot be safely preserved after retries\");\n        return Ok(None);\n    };")
+          edit("clipboard.rs", "                let Ok(handle) = GetClipboardData(format) else {\n                    if strict {\n                        tracing::debug!(format, \"clipboard snapshot rejected: GetClipboardData failed\");\n                        return None;\n                    }\n                    continue;\n                };", "                let handle = match GetClipboardData(format) {\n                    Ok(handle) => handle,\n                    Err(error) => {\n                        if strict {\n                            let mut owner_pid = 0;\n                            if let Ok(hwnd) = GetClipboardOwner() {\n                                GetWindowThreadProcessId(hwnd, Some(&mut owner_pid));\n                            }\n                            tracing::debug!(format, owner_pid, hresult = error.code().0,\n                                \"clipboard snapshot rejected: GetClipboardData failed\");\n                            return None;\n                        }\n                        continue;\n                    }\n                };")
+          GLOSSA_CUSTOM7_FIX
+          git diff --check
+          git diff -- crates/glossa-platform/src/clipboard.rs crates/glossa-platform/src/selection.rs > custom7-fix.patch
+          test -s custom7-fix.patch
       - name: Install the pinned Rust compiler
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
@@ -1185,6 +1203,8 @@ jobs:
         run: cargo test --release --locked --target "$TARGET" -p glossa-platform --lib clipboard_guard_rejects_new_copy_or_owner
       - name: Test clipboard bitmap format handling
         run: cargo test --release --locked --target "$TARGET" -p glossa-platform --lib clipboard_bitmap_regeneration_requires_saved_dib
+      - name: Test Scintilla selection encoding
+        run: cargo test --release --locked --target "$TARGET" -p glossa-platform --lib scintilla_selection_encoding_is_safe
       - name: Build Windows x64
         run: cargo build --release --locked --target "$TARGET" -p glossa-ui-egui -p glossa-cli
       - name: Test outside-click window matching
@@ -1200,12 +1220,12 @@ jobs:
           cp -r modules/js modules/python "dist/$NAME/examples/modules/"
           cp -r sdk/python "dist/$NAME/sdk/"
           find "dist/$NAME" -name __pycache__ -prune -exec rm -rf {} +
-          cp outside-click.patch mouse-clipboard-fallback.patch clipboard-fix.patch popup-hide-fix.patch custom6-fix.patch "dist/$NAME/"
-          printf 'Custom unsigned build of Glossa 0.1.0; outside-click and Ctrl/Alt/Shift/Ctrl-or-Alt patch included. Default modifier: Alt. Optional mouse clipboard fallback (off by default); custom.4 safer clipboard restore; custom.5 immediate native popup hiding; custom.6 clipboard format compatibility and simpler popup.\n' > "dist/$NAME/CUSTOM-BUILD.txt"
+          cp outside-click.patch mouse-clipboard-fallback.patch clipboard-fix.patch popup-hide-fix.patch custom6-fix.patch custom7-fix.patch "dist/$NAME/"
+          printf 'Custom unsigned build of Glossa 0.1.0; outside-click and Ctrl/Alt/Shift/Ctrl-or-Alt patch included. Default modifier: Alt. Optional mouse clipboard fallback (off by default); custom.4 safer clipboard restore; custom.5 immediate native popup hiding; custom.6 clipboard format compatibility and simpler popup; custom.7 direct Notepad++ selection and clipboard retries.\n' > "dist/$NAME/CUSTOM-BUILD.txt"
       - name: Upload the portable package
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: glossa-0.1.0-custom.6-windows-x64
-          path: dist/glossa-0.1.0-custom.6-windows-x64/
+          name: glossa-0.1.0-custom.7-windows-x64
+          path: dist/glossa-0.1.0-custom.7-windows-x64/
           if-no-files-found: error
           retention-days: 90
