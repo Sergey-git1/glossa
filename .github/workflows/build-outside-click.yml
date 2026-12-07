@@ -1,12 +1,12 @@
 # Custom Glossa 0.1.0 Windows portable build (outside-click feature).
 # Save this file at .github/workflows/build-outside-click.yml in your fork.
 # It checks out the original uploaded source revision and applies the patch.
-name: Glossa 0.1.0 - direct Scintilla selection - Windows x64
+name: Glossa 0.1.0 - popup copy buttons - Windows x64
 
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [build/custom8-copy-buttons]
     paths:
       - '.github/workflows/build-outside-click.yml'
 
@@ -24,7 +24,7 @@ jobs:
       TARGET: x86_64-pc-windows-msvc
       RUSTFLAGS: -C target-feature=+crt-static
       CARGO_TERM_COLOR: always
-      NAME: glossa-0.1.0-custom.7-windows-x64
+      NAME: glossa-0.1.0-custom.8-windows-x64
     steps:
       - name: Checkout the exact original source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -1186,6 +1186,223 @@ jobs:
           git diff --check
           git diff -- crates/glossa-platform/src/clipboard.rs crates/glossa-platform/src/selection.rs > custom7-fix.patch
           test -s custom7-fix.patch
+      - name: Apply popup copy button patch
+        run: |
+          cat > custom8-copy-buttons.patch <<'GLOSSA_COPY_8'
+          diff --git a/crates/glossa-ui-egui/src/app.rs b/crates/glossa-ui-egui/src/app.rs
+          index 1f38da9..24e5014 100644
+          --- a/crates/glossa-ui-egui/src/app.rs
+          +++ b/crates/glossa-ui-egui/src/app.rs
+          @@ -410,21 +410,29 @@ pub fn copy_text(&mut self, text: &str) {
+           
+               /// Copy without saying "Copied": the popup's copy button needs no
+               /// message, which only cluttered it. A failure is still reported.
+          -    pub fn copy_text_quietly(&mut self, text: &str) {
+          -        self.copy_text_with(text, false);
+          +    /// Return true only if the clipboard backend confirmed the write.
+          +    pub fn copy_text_quietly(&mut self, text: &str) -> bool {
+          +        self.copy_text_with(text, false)
+               }
+           
+          -    fn copy_text_with(&mut self, text: &str, announce: bool) {
+          +    fn copy_text_with(&mut self, text: &str, announce: bool) -> bool {
+                   match self.clipboard.as_mut() {
+                       Some(c) => match c.set_text(text) {
+                           Ok(()) if announce => {
+                               let msg = self.t("msg.copied");
+                               self.notify(msg, false);
+          +                    true
+          +                }
+          +                Ok(()) => true,
+          +                Err(e) => {
+          +                    self.report(&e);
+          +                    false
+                           }
+          -                Ok(()) => {}
+          -                Err(e) => self.report(&e),
+                       },
+          -            None => self.ctx.copy_text(text.to_owned()),
+          +            None => {
+          +                self.ctx.copy_text(text.to_owned());
+          +                false // The deferred egui command has no write confirmation.
+          +            }
+                   }
+               }
+           
+          diff --git a/crates/glossa-ui-egui/src/popup.rs b/crates/glossa-ui-egui/src/popup.rs
+          index c0bc9d7..5f1d328 100644
+          --- a/crates/glossa-ui-egui/src/popup.rs
+          +++ b/crates/glossa-ui-egui/src/popup.rs
+          @@ -26,8 +26,17 @@
+           /// The smallest the popup window may be, in points.
+           const MIN_SIZE: egui::Vec2 = egui::vec2(160.0, 48.0);
+           
+          +#[derive(Clone, Copy, PartialEq, Eq)]
+          +enum CopyLocation {
+          +    Header,
+          +    End,
+          +}
+          +
+          +const COPY_CONFIRMATION: Duration = Duration::from_millis(1500);
+          +
+           pub struct PopupState {
+               pub source: String,
+          +    copied: Option<(CopyLocation, u64, Instant)>,
+               pub job: u64,
+               pub outcome: Option<Arc<TranslationOutcome>>,
+               pub error: Option<crate::errors::ErrorView>,
+          @@ -76,6 +85,39 @@ pub struct PopupState {
+           
+           const ID: &str = "glossa-popup";
+           
+          +fn copy_confirmation(
+          +    copied: Option<(CopyLocation, u64, Instant)>,
+          +    location: CopyLocation,
+          +    job: u64,
+          +    now: Instant,
+          +) -> Option<Duration> {
+          +    let (at, copied_job, until) = copied?;
+          +    if at != location || copied_job != job || until <= now {
+          +        return None;
+          +    }
+          +    Some(until.duration_since(now))
+          +}
+          +
+          +fn copy_button(
+          +    ui: &mut egui::Ui, look: &crate::style::Look, app: &mut GlossaApp,
+          +    st: &mut PopupState, location: CopyLocation, size: f32, text: &str,
+          +) {
+          +    let now = Instant::now();
+          +    let enabled = !st.busy && !text.is_empty();
+          +    let remaining = if enabled { copy_confirmation(st.copied, location, st.job, now) } else { None };
+          +    let tip = app.t(if remaining.is_some() { "msg.copied" } else { "popup.copy" });
+          +    if let Some(delay) = remaining {
+          +        ui.ctx().request_repaint_after(delay);
+          +    }
+          +    let icon = if remaining.is_some() { Icon::Check } else { Icon::Copy };
+          +    if icons::sized_button(ui, look, icon, &tip, size, enabled).clicked()
+          +        && app.copy_text_quietly(text)
+          +    {
+          +        st.copied = Some((location, st.job, now + COPY_CONFIRMATION));
+          +        ui.ctx().request_repaint();
+          +    }
+          +}
+          +
+           /// The header's language list.
+           fn target_menu_id() -> egui::Id {
+               egui::Id::unique("glossa-popup-target")
+          @@ -108,6 +150,7 @@ pub fn open(app: &mut GlossaApp, text: String, cursor: Option<(i32, i32)>) {
+               // A language list left open by the last popup goes with it.
+               crate::dropdown::close(&app.ctx, target_menu_id());
+               app.popup = Some(PopupState {
+          +        copied: None,
+                   source: text,
+                   job,
+                   outcome: None,
+          @@ -193,6 +236,7 @@ pub fn show_text(app: &mut GlossaApp, source: String, outcome: Option<Arc<Transl
+               // A language list left open by the last popup goes with it.
+               crate::dropdown::close(&app.ctx, target_menu_id());
+               app.popup = Some(PopupState {
+          +        copied: None,
+                   source,
+                   job: 0,
+                   busy: false,
+          @@ -542,6 +586,9 @@ fn body(app: &mut GlossaApp, ui: &mut egui::Ui, st: &mut PopupState) -> (bool, e
+               // `icon` is what they really take, for measuring.
+               let icon_base = 18.0 * cfg.icon_scale.clamp(0.75, 2.5);
+               let icon = (icon_base * look.icon_scale).round();
+          +    let copy_base = (icon_base * 1.35).max(26.0);
+          +    let copy_size = (copy_base * look.icon_scale).round();
+          +    let header_icon = if cfg.icons.copy { copy_size } else { icon };
+               // The service strip's height, kept free even while it is hidden so the
+               // window does not grow when the pointer enters.
+               let strip_providers: Vec<_> = if st.from_ocr {
+          @@ -629,13 +676,14 @@ fn body(app: &mut GlossaApp, ui: &mut egui::Ui, st: &mut PopupState) -> (bool, e
+                       let small = (small_base * look.icon_scale).round();
+                       let n_controls = 2 + usize::from(st.user_size.is_some());
+                       let controls_w = n_controls as f32 * (small + 2.0);
+          -            let actions_w = n_actions as f32 * (icon + 1.0);
+          -            let row_h = icon.max(small) + 2.0;
+          +            let copy_extra = if cfg.icons.copy { copy_size - icon } else { 0.0 };
+          +            let actions_w = n_actions as f32 * (icon + 1.0) + copy_extra;
+          +            let row_h = header_icon.max(small) + 2.0;
+                       let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::hover());
+                       let centre = soft_clamp(
+                           ui.ctx().content_rect().center().x,
+                           row.left() + actions_w / 2.0,
+          -                row.right() - actions_w / 2.0,
+          +                row.right() - controls_w - actions_w / 2.0,
+                       );
+                       let actions_rect = egui::Rect::from_center_size(egui::pos2(centre, row.center().y), vec2(actions_w, row_h));
+                       let controls_rect =
+          @@ -758,10 +806,8 @@ fn body(app: &mut GlossaApp, ui: &mut egui::Ui, st: &mut PopupState) -> (bool, e
+                               let lang = st.outcome.as_ref().map(|o| o.pair.from).unwrap_or(LangId::AUTO);
+                               app.speak(&st.source, lang);
+                           }
+          -                if cfg.icons.copy
+          -                    && icons::sized_button(ui, &look, Icon::Copy, &app.t("popup.copy"), size, has).clicked()
+          -                {
+          -                    app.copy_text_quietly(&translation);
+          +                if cfg.icons.copy {
+          +                    copy_button(ui, &look, app, st, CopyLocation::Header, copy_base, &translation);
+                           }
+                           if cfg.icons.replace
+                               && icons::sized_button(ui, &look, Icon::Replace, &app.t("popup.replace"), size, has).clicked()
+          @@ -816,7 +862,7 @@ fn body(app: &mut GlossaApp, ui: &mut egui::Ui, st: &mut PopupState) -> (bool, e
+                       let scroll_h = if fixed {
+                           (ui.available_height() - strip_h - 2.0 * ui.spacing().item_spacing.y).max(20.0)
+                       } else {
+          -                cfg.max_height - 40.0 - icon - strip_h
+          +                cfg.max_height - 40.0 - header_icon - strip_h
+                       };
+                       if let Some(partial) = st.partial.clone().filter(|_| st.busy) {
+                           let rtl = glossa_core::text::guessed_direction(&partial).is_rtl();
+          @@ -895,7 +941,12 @@ fn body(app: &mut GlossaApp, ui: &mut egui::Ui, st: &mut PopupState) -> (bool, e
+                                       .id_salt("popup-secondary")
+                                       .max_height(rest)
+                                       .auto_shrink([false, false])
+          -                            .show(ui, |ui| secondary_label(ui, extra));
+          +                            .show(ui, |ui| {
+          +                                secondary_label(ui, extra);
+          +                                if cfg.icons.copy && !primary.is_empty() {
+          +                                    copy_button(ui, &look, app, st, CopyLocation::End, copy_base, &primary);
+          +                                }
+          +                            });
+                               }
+                               _ => {
+                                   let out = egui::ScrollArea::vertical()
+          @@ -911,6 +962,9 @@ fn body(app: &mut GlossaApp, ui: &mut egui::Ui, st: &mut PopupState) -> (bool, e
+                                               ui.add_space(5.0);
+                                               secondary_label(ui, extra);
+                                           }
+          +                                if cfg.icons.copy && !primary.is_empty() {
+          +                                    copy_button(ui, &look, app, st, CopyLocation::End, copy_base, &primary);
+          +                                }
+                                       });
+                                   // The scroll area is no taller than the window is now,
+                                   // so a longer text would never make the window grow:
+          @@ -1120,6 +1174,17 @@ fn soft_clamp_never_panics() {
+                   assert_eq!(soft_clamp(2.0, 1.0, 3.0), 2.0);
+               }
+           
+          +    #[test]
+          +    fn copy_confirmation_is_temporary_and_local_to_the_result_and_button() {
+          +        let now = Instant::now();
+          +        let same = Some((CopyLocation::End, 42, now + COPY_CONFIRMATION));
+          +        assert_eq!(copy_confirmation(same, CopyLocation::End, 42, now), Some(COPY_CONFIRMATION));
+          +        assert_eq!(copy_confirmation(same, CopyLocation::Header, 42, now), None);
+          +        assert_eq!(copy_confirmation(same, CopyLocation::End, 43, now), None);
+          +        assert_eq!(copy_confirmation(same, CopyLocation::End, 42, now + COPY_CONFIRMATION), None);
+          +        assert_eq!(copy_confirmation(None, CopyLocation::End, 42, now), None);
+          +    }
+          +
+               #[test]
+               fn service_names_are_shortened_for_the_header() {
+                   assert_eq!(short_service("Microsoft Translator"), "Microsoft");
+          GLOSSA_COPY_8
+          git apply --check custom8-copy-buttons.patch
+          git apply custom8-copy-buttons.patch
+          git diff --check
       - name: Install the pinned Rust compiler
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
@@ -1205,6 +1422,8 @@ jobs:
         run: cargo test --release --locked --target "$TARGET" -p glossa-platform --lib clipboard_bitmap_regeneration_requires_saved_dib
       - name: Test Scintilla selection encoding
         run: cargo test --release --locked --target "$TARGET" -p glossa-platform --lib scintilla_selection_encoding_is_safe
+      - name: Test popup copy confirmation
+        run: cargo test --release --locked --target "$TARGET" -p glossa-ui-egui --bin glossa copy_confirmation_is_temporary_and_local_to_the_result_and_button
       - name: Build Windows x64
         run: cargo build --release --locked --target "$TARGET" -p glossa-ui-egui -p glossa-cli
       - name: Test outside-click window matching
@@ -1220,12 +1439,12 @@ jobs:
           cp -r modules/js modules/python "dist/$NAME/examples/modules/"
           cp -r sdk/python "dist/$NAME/sdk/"
           find "dist/$NAME" -name __pycache__ -prune -exec rm -rf {} +
-          cp outside-click.patch mouse-clipboard-fallback.patch clipboard-fix.patch popup-hide-fix.patch custom6-fix.patch custom7-fix.patch "dist/$NAME/"
+          cp outside-click.patch mouse-clipboard-fallback.patch clipboard-fix.patch popup-hide-fix.patch custom6-fix.patch custom7-fix.patch custom8-copy-buttons.patch "dist/$NAME/"
           printf 'Custom unsigned build of Glossa 0.1.0; outside-click and Ctrl/Alt/Shift/Ctrl-or-Alt patch included. Default modifier: Alt. Optional mouse clipboard fallback (off by default); custom.4 safer clipboard restore; custom.5 immediate native popup hiding; custom.6 clipboard format compatibility and simpler popup; custom.7 direct Notepad++ selection and clipboard retries.\n' > "dist/$NAME/CUSTOM-BUILD.txt"
       - name: Upload the portable package
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: glossa-0.1.0-custom.7-windows-x64
-          path: dist/glossa-0.1.0-custom.7-windows-x64/
+          name: glossa-0.1.0-custom.8-windows-x64
+          path: dist/glossa-0.1.0-custom.8-windows-x64/
           if-no-files-found: error
-          retention-days: 90
+          retention-days: 3
