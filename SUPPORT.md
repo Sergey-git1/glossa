@@ -1,17 +1,16 @@
 # Getting help
 
 Glossa is a free, open-source project maintained in spare time. There is
-no paid support and no guaranteed response time. Вопросы и сообщения об
-ошибках можно писать по-русски.
+no paid support and no guaranteed response time.
 
 ## Before asking
 
 1. [Troubleshooting](docs/troubleshooting.md) covers the usual problems by
-   symptom (по-русски: [docs/ru/troubleshooting.md](docs/ru/troubleshooting.md)).
+   symptom ([Russian version](docs/ru/troubleshooting.md)).
 2. `glossa-cli doctor` says what works on your machine and why something
    does not.
 3. The [documentation index](docs/README.md) lists every page
-   ([по-русски](docs/README.ru.md)).
+   ([Russian documentation index](docs/README.ru.md)).
 4. Search the [existing issues](https://github.com/bropines/glossa/issues?q=is%3Aissue),
    closed ones included.
 

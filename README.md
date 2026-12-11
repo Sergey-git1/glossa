@@ -396,7 +396,7 @@ failed and why.
 ## Documentation
 
 All pages, by topic: [docs/README.md](docs/README.md)
-([по-русски](docs/README.ru.md)).
+([Russian documentation](docs/README.ru.md)).
 
 | page | what it covers |
 |---|---|

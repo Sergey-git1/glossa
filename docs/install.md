@@ -1,7 +1,7 @@
 # Installing Glossa
 
 In a hurry? [Getting started](getting-started.md) is the short version.
-По-русски: [ru/install.md](ru/install.md). Installing on other people's
+[Russian version](ru/install.md). Installing on other people's
 machines: [Deployment](deployment.md).
 
 Every [release](https://github.com/bropines/glossa/releases) has these files

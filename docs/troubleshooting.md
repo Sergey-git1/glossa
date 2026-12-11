@@ -1,8 +1,7 @@
 # Troubleshooting
 
 By symptom. If nothing here helps, [the last section](#reporting-a-bug)
-says what to collect before opening an issue. По-русски:
-[ru/troubleshooting.md](ru/troubleshooting.md).
+says what to collect before opening an issue. [Russian version](ru/troubleshooting.md).
 
 - [First steps](#first-steps)
 - [The program does not start](#the-program-does-not-start):
