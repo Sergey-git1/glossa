@@ -1,12 +1,12 @@
 # Custom Glossa 0.1.0 Windows portable build (outside-click feature).
 # Save this file at .github/workflows/build-outside-click.yml in your fork.
 # It checks out the original uploaded source revision and applies the patch.
-name: Glossa 0.1.0 - popup copy buttons - Windows x64
+name: Glossa 0.1.0-custom.9 - QuickJS security - Windows x64
 
 on:
   workflow_dispatch:
   push:
-    branches: [build/custom8-copy-buttons]
+    branches: [build/custom9-quickjs-security]
     paths:
       - '.github/workflows/build-outside-click.yml'
 
@@ -24,7 +24,7 @@ jobs:
       TARGET: x86_64-pc-windows-msvc
       RUSTFLAGS: -C target-feature=+crt-static
       CARGO_TERM_COLOR: always
-      NAME: glossa-0.1.0-custom.8-windows-x64
+      NAME: glossa-0.1.0-custom.9-windows-x64
     steps:
       - name: Checkout the exact original source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -1403,6 +1403,95 @@ jobs:
           git apply --check custom8-copy-buttons.patch
           git apply custom8-copy-buttons.patch
           git diff --check
+      - name: Apply upstream QuickJS security fix (RUSTSEC-2026-0709)
+        run: |
+          cat > custom9-quickjs-security.patch <<'GLOSSA_SECURITY_9'
+          diff --git a/Cargo.lock b/Cargo.lock
+          index 0a01d8e..8f6c787 100644
+          --- a/Cargo.lock
+          +++ b/Cargo.lock
+          @@ -4395,18 +4395,18 @@ dependencies = [
+           
+           [[package]]
+           name = "rquickjs"
+          -version = "0.14.0"
+          +version = "0.15.0"
+           source = "registry+https://github.com/rust-lang/crates.io-index"
+          -checksum = "a0a22bf72f515cc4189dd7c63d016f6de92a11eee98ddf7dd64794198f6eb34e"
+          +checksum = "7a4dcc7db1e888829a16605ecec1c3a9a77aced8f768f2edd8206aabfeeef5eb"
+           dependencies = [
+            "rquickjs-core",
+           ]
+           
+           [[package]]
+           name = "rquickjs-core"
+          -version = "0.14.0"
+          +version = "0.15.0"
+           source = "registry+https://github.com/rust-lang/crates.io-index"
+          -checksum = "6657979a24d543e5fc66f32cef2f47ca82ce8eb55cec5f7d59a12b7b570bbf24"
+          +checksum = "4e1d41096cc0f517c0549e590c4aeca7ddde905b5e8db4a30b184210378f5bc5"
+           dependencies = [
+            "hashbrown 0.17.1",
+            "relative-path",
+          @@ -4415,9 +4415,9 @@ dependencies = [
+           
+           [[package]]
+           name = "rquickjs-sys"
+          -version = "0.14.0"
+          +version = "0.15.0"
+           source = "registry+https://github.com/rust-lang/crates.io-index"
+          -checksum = "cee271d0eeba64f0915b846cb7ae02e16faf3dfdffdca91731101d9d30fe3423"
+          +checksum = "a0204d8d85764c3e52c58764a91cfcd962d4f3eeb7cba6f37f570e86d4c3a940"
+           dependencies = [
+            "cc",
+           ]
+          diff --git a/Cargo.toml b/Cargo.toml
+          index eb87709..5b4c18a 100644
+          --- a/Cargo.toml
+          +++ b/Cargo.toml
+          @@ -71,7 +71,7 @@ ureq = { version = "3", features = ["json", "socks-proxy", "gzip"] }
+           image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+           
+           # -- scripting --------------------------------------------------------------
+          -rquickjs = { version = "0.14", default-features = false, features = ["std"] }
+          +rquickjs = { version = "0.15", default-features = false, features = ["std"] }
+           stacker = "0.1"
+           libloading = "0.9"
+           
+          diff --git a/crates/glossa-modules/src/runtime/js/engine.rs b/crates/glossa-modules/src/runtime/js/engine.rs
+          index f667f58..14d0b9c 100644
+          --- a/crates/glossa-modules/src/runtime/js/engine.rs
+          +++ b/crates/glossa-modules/src/runtime/js/engine.rs
+          @@ -547,9 +547,22 @@ pub fn settle<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Value<'js>, Stri
+                       Some(Ok(v)) => return Ok(v),
+                       Some(Err(e)) => return Err(describe(ctx, e)),
+                       None => {
+          -                if !ctx.execute_pending_job() {
+          -                    // A failing job leaves its exception behind; report the
+          -                    // time limit if that is what stopped it.
+          +                if let Err(err) = ctx.drain_jobs() {
+          +                    // A failing job leaves its exception in the runtime;
+          +                    // report the time limit or stop reason if that is what
+          +                    // interrupted it.
+          +                    if TIMED_OUT.with(Cell::get) {
+          +                        return Err(time_limit_message());
+          +                    }
+          +                    if let Some(stop) = STOPPED.with(Cell::get) {
+          +                        return Err(stop_message(stop));
+          +                    }
+          +                    return match err.into_value(ctx) {
+          +                        Ok(val) => Err(describe(ctx, ctx.throw(val))),
+          +                        Err(e) => Err(describe(ctx, e)),
+          +                    };
+          +                }
+          +                if promise.result::<Value>().is_none() {
+                               if TIMED_OUT.with(Cell::get) {
+                                   return Err(time_limit_message());
+                               }
+          GLOSSA_SECURITY_9
+          git apply --check custom9-quickjs-security.patch
+          git apply custom9-quickjs-security.patch
+          git diff --check
       - name: Install the pinned Rust compiler
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
@@ -1410,6 +1499,12 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - name: Fetch locked dependencies
         run: cargo fetch --locked
+      - name: Verify fixed QuickJS dependency in Windows app
+        run: |
+          cargo tree --locked --target "$TARGET" -p glossa-ui-egui -i rquickjs-sys@0.15.0
+          python -c "import tomllib; p=tomllib.load(open('Cargo.lock','rb'))['package']; assert {x['name']:x['version'] for x in p if x['name'] in ('rquickjs','rquickjs-core','rquickjs-sys')} == dict.fromkeys(('rquickjs','rquickjs-core','rquickjs-sys'),'0.15.0')"
+      - name: Test JavaScript runtime and promises
+        run: cargo test --release --locked --target "$TARGET" -p glossa-modules --lib runtime::js::engine::tests
       - name: Test configuration compatibility
         run: cargo test --release --locked --target "$TARGET" -p glossa-core popup_outside_click_is_opt_in_and_round_trips
       - name: Test mouse modifier defaults and matching
@@ -1439,12 +1534,12 @@ jobs:
           cp -r modules/js modules/python "dist/$NAME/examples/modules/"
           cp -r sdk/python "dist/$NAME/sdk/"
           find "dist/$NAME" -name __pycache__ -prune -exec rm -rf {} +
-          cp outside-click.patch mouse-clipboard-fallback.patch clipboard-fix.patch popup-hide-fix.patch custom6-fix.patch custom7-fix.patch custom8-copy-buttons.patch "dist/$NAME/"
-          printf 'Custom unsigned build of Glossa 0.1.0; outside-click and Ctrl/Alt/Shift/Ctrl-or-Alt patch included. Default modifier: Alt. Optional mouse clipboard fallback (off by default); custom.4 safer clipboard restore; custom.5 immediate native popup hiding; custom.6 clipboard format compatibility and simpler popup; custom.7 direct Notepad++ selection and clipboard retries.\n' > "dist/$NAME/CUSTOM-BUILD.txt"
+          cp outside-click.patch mouse-clipboard-fallback.patch clipboard-fix.patch popup-hide-fix.patch custom6-fix.patch custom7-fix.patch custom8-copy-buttons.patch custom9-quickjs-security.patch "dist/$NAME/"
+          printf 'Custom unsigned build of Glossa 0.1.0; outside-click and Ctrl/Alt/Shift/Ctrl-or-Alt patch included. Default modifier: Alt. Optional mouse clipboard fallback (off by default); custom.4 safer clipboard restore; custom.5 immediate native popup hiding; custom.6 clipboard format compatibility and simpler popup; custom.7 direct Notepad++ selection and clipboard retries; custom.8 two larger popup copy buttons; custom.9 rquickjs 0.15.0 security backport (RUSTSEC-2026-0709, upstream 911fff0).\n' > "dist/$NAME/CUSTOM-BUILD.txt"
       - name: Upload the portable package
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: glossa-0.1.0-custom.8-windows-x64
-          path: dist/glossa-0.1.0-custom.8-windows-x64/
+          name: glossa-0.1.0-custom.9-windows-x64
+          path: dist/glossa-0.1.0-custom.9-windows-x64/
           if-no-files-found: error
           retention-days: 3
