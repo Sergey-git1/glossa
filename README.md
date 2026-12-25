@@ -11,7 +11,8 @@
 
 <p align="center">
   <a href="https://github.com/bropines/glossa/actions/workflows/ci.yml"><img src="https://github.com/bropines/glossa/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/bropines/glossa/releases"><img src="https://img.shields.io/github/v/release/bropines/glossa?include_prereleases&filter=v*&label=release" alt="Latest release"></a>
+  <a href="https://github.com/Sergey-git1/glossa/releases/latest"><img src="https://img.shields.io/badge/Custom%20Edition-Windows%20x64-blue" alt="Download the latest Windows x64 Custom Edition"></a>
+  <a href="https://github.com/bropines/glossa/releases"><img src="https://img.shields.io/github/v/release/bropines/glossa?include_prereleases&filter=v*&label=upstream%20release" alt="Upstream release"></a>
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="MIT OR Apache-2.0"></a>
   <img src="https://img.shields.io/badge/platforms-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-555" alt="Windows, macOS and Linux">
 </p>
@@ -94,8 +95,10 @@
 
 ### Download
 
-Take the file for your system from the
-[releases](https://github.com/bropines/glossa/releases):
+**[Download the latest Windows x64 Custom Edition](https://github.com/Sergey-git1/glossa/releases/latest).** This fork provides a portable Windows build with enlarged copy buttons in the translation popup, outside-click dismissal and configurable mouse-mode modifiers. Extract the ZIP and run `glossa.exe`. For future Custom Edition updates, use this release page; the current in-app update check points to upstream Glossa.
+
+For the original Glossa and other platforms, take the file for your system from the
+[upstream releases](https://github.com/bropines/glossa/releases):
 
 | system | take |
 |---|---|
